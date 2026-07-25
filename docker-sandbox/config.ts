@@ -1,0 +1,189 @@
+/**
+ * Config discovery, default Dockerfile, and global/project merge.
+ *
+ * Global scope:  ~/.pi/agent/extensions/docker-sandbox/
+ * Project scope: <cwd>/.pi/docker-sandbox/
+ *
+ * Each scope may contain `Dockerfile.sandbox` and `sandbox.yaml`.
+ */
+
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { parse as parseYaml } from "yaml";
+import { BASE_IMAGE_TAG, type Mount } from "./docker.ts";
+
+export const CONFIG_SUBDIR = "docker-sandbox";
+export const DOCKERFILE_NAME = "Dockerfile.sandbox";
+export const YAML_NAME = "sandbox.yaml";
+
+export interface ScopePaths {
+	dir: string;
+	dockerfile: string;
+	yaml: string;
+}
+
+export interface SandboxYaml {
+	/** Bind mounts, each "host:container[:ro|rw]". */
+	mounts?: string[];
+	/** Env entries: bare "NAME" (host passthrough) or "NAME=value" (literal). */
+	env?: string[];
+}
+
+export interface ResolvedConfig {
+	mounts: Mount[];
+	/** Fully resolved "NAME=value" strings ready for `docker run -e`. */
+	env: string[];
+}
+
+/** The default base Dockerfile, shipped once and never overwritten. */
+export const DEFAULT_DOCKERFILE = `# ============================================================================
+# pi Docker Sandbox — base image
+#
+# This file is built lazily to the tag "pi-sandbox-base:latest" and used as
+# the base for every sandbox container. You (or the agent) may edit this file
+# to customize the sandbox environment.
+#
+# DO NOT TOUCH — required additions
+# ----------------------------------------------------------------------------
+# The FROM line and the package installation below are required for pi's
+# built-in tools (bash/read/write/edit) to work inside the container. You may
+# ADD to this image, but do not remove these lines.
+FROM alpine
+
+RUN apk add --no-cache \\
+	bash \\
+	coreutils \\
+	file \\
+	git \\
+	ripgrep \\
+	curl \\
+	ca-certificates
+# ----------------------------------------------------------------------------
+# END DO NOT TOUCH
+# ============================================================================
+
+# Add your own customizations below this line.
+`;
+
+export function globalPaths(): ScopePaths {
+	const dir = join(getAgentDir(), "extensions", CONFIG_SUBDIR);
+	return { dir, dockerfile: join(dir, DOCKERFILE_NAME), yaml: join(dir, YAML_NAME) };
+}
+
+export function projectPaths(cwd: string): ScopePaths {
+	const dir = join(cwd, CONFIG_DIR_NAME, CONFIG_SUBDIR);
+	return { dir, dockerfile: join(dir, DOCKERFILE_NAME), yaml: join(dir, YAML_NAME) };
+}
+
+/**
+ * Ensure the default global Dockerfile exists. Never overwrites an existing
+ * file, so upgrades cannot clobber user/agent edits.
+ */
+export function ensureDefaultDockerfile(): void {
+	const { dir, dockerfile } = globalPaths();
+	if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+	if (!existsSync(dockerfile)) {
+		writeFileSync(dockerfile, DEFAULT_DOCKERFILE, "utf-8");
+	}
+}
+
+/** Parse a sandbox.yaml file, tolerating a missing file. */
+export function parseSandboxYaml(path: string): SandboxYaml {
+	if (!existsSync(path)) return {};
+	try {
+		const parsed = parseYaml(readFileSync(path, "utf-8")) as SandboxYaml | null;
+		return parsed ?? {};
+	} catch (e) {
+		console.error(`Warning: could not parse ${path}: ${e}`);
+		return {};
+	}
+}
+
+/** Parse a single "host:container[:mode]" mount spec into a Mount. */
+function parseMountSpec(spec: string): Mount | null {
+	const parts = spec.split(":");
+	if (parts.length < 2) return null;
+	let mode: "ro" | "rw" = "rw";
+	let host: string;
+	let container: string;
+	if (parts.length >= 3 && (parts[parts.length - 1] === "ro" || parts[parts.length - 1] === "rw")) {
+		mode = parts.pop() as "ro" | "rw";
+	}
+	// Re-join in case container path contained a colon (unlikely on unix).
+	host = parts[0];
+	container = parts.slice(1).join(":");
+	if (!host || !container) return null;
+	return { host, container, mode };
+}
+
+/** Resolve one env entry into a "NAME=value" literal. */
+function resolveEnvEntry(entry: string): string | null {
+	const eq = entry.indexOf("=");
+	if (eq >= 0) {
+		// Literal NAME=value, used verbatim.
+		return entry;
+	}
+	// Passthrough: read the real host value.
+	const val = process.env[entry];
+	if (val === undefined) return null;
+	return `${entry}=${val}`;
+}
+
+/**
+ * Deep-merge global and project sandbox config with project precedence.
+ * Mounts merge by container target; env merges by variable name.
+ */
+export function mergeConfig(global: SandboxYaml, project: SandboxYaml): ResolvedConfig {
+	// Mounts keyed by container target for conflict resolution.
+	const mountsByTarget = new Map<string, Mount>();
+	for (const spec of global.mounts ?? []) {
+		const m = parseMountSpec(spec);
+		if (m) mountsByTarget.set(m.container, m);
+	}
+	for (const spec of project.mounts ?? []) {
+		const m = parseMountSpec(spec);
+		if (m) mountsByTarget.set(m.container, m); // project overrides
+	}
+
+	// Env keyed by variable name for conflict resolution.
+	const envByName = new Map<string, string>();
+	const addEnv = (entries: string[] | undefined) => {
+		for (const entry of entries ?? []) {
+			const resolved = resolveEnvEntry(entry);
+			if (resolved === null) continue;
+			const name = resolved.slice(0, resolved.indexOf("="));
+			envByName.set(name, resolved);
+		}
+	};
+	addEnv(global.env);
+	addEnv(project.env); // project overrides
+
+	return {
+		mounts: [...mountsByTarget.values()],
+		env: [...envByName.values()],
+	};
+}
+
+/**
+ * Validate that a project Dockerfile builds from the base image.
+ * Returns null if valid, otherwise an error message.
+ */
+export function validateProjectDockerfile(contents: string): string | null {
+	// Find the first non-comment, non-blank line; it must be a FROM pi-sandbox-base.
+	const lines = contents.split(/\r?\n/);
+	for (const raw of lines) {
+		const line = raw.trim();
+		if (!line || line.startsWith("#")) continue;
+		const m = /^FROM\s+(\S+)/i.exec(line);
+		if (!m) {
+			return `Project ${DOCKERFILE_NAME} must begin with a FROM instruction using ${BASE_IMAGE_TAG}.`;
+		}
+		const image = m[1];
+		if (image !== "pi-sandbox-base" && image !== BASE_IMAGE_TAG) {
+			return `Project ${DOCKERFILE_NAME} must use \`FROM pi-sandbox-base\` (found \`FROM ${image}\`).`;
+		}
+		return null; // valid
+	}
+	return `Project ${DOCKERFILE_NAME} is empty or has no FROM instruction.`;
+}
