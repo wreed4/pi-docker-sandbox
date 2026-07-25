@@ -77,7 +77,23 @@ env:
 
 Global and project `sandbox.yaml` are **deep-merged with project precedence**: mounts
 merge by container target, env merges by variable name; on conflict the project value
-wins.
+wins. `HOME` is passed through from the host by default (env var only) so `~` resolves;
+you can override it with an explicit `env` entry.
+
+## User & permissions
+
+The container runs as a **non-root user matching the host UID/GID** of the process that
+launched pi (via docker `--user <uid>:<gid>`), and all `docker exec` operations use the
+same mapping. This means files the agent creates in bind-mounted paths keep **host
+ownership** — no `sudo` needed to edit or delete them afterwards.
+
+- `HOME` is passed through as an **environment variable only** so `~`/`$HOME` resolve to
+  the expected path; the host home directory is **not** mounted. If a tool needs a real
+  home on disk, add an explicit mount in `sandbox.yaml`.
+- Because the container is not root, operations requiring root (e.g. runtime `apk add`)
+  fail — install packages at **build time** in your `Dockerfile.sandbox` instead.
+- On platforms without POSIX UID/GID (e.g. Windows), the extension falls back to the
+  image's default user.
 
 ## Host-side tools (approval-gated)
 

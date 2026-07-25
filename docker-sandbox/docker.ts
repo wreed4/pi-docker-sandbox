@@ -23,6 +23,8 @@ export interface ExecOptions {
 	/** Timeout in seconds. */
 	timeout?: number;
 	cwd?: string;
+	/** Optional `uid:gid` to run the exec as (docker `--user`). */
+	user?: string;
 }
 
 export interface ExecResult {
@@ -110,8 +112,10 @@ export async function runContainer(
 	mounts: Mount[],
 	env: string[],
 	workdir: string,
+	user?: string,
 ): Promise<void> {
 	const args = ["run", "-d", "--name", name, "-w", workdir];
+	if (user) args.push("--user", user);
 	for (const m of mounts) {
 		args.push("-v", `${m.host}:${m.container}:${m.mode}`);
 	}
@@ -126,10 +130,11 @@ export async function runContainer(
 
 /** Execute a command inside the running container via `docker exec`. */
 export function execInContainer(name: string, command: string, opts: ExecOptions = {}): Promise<ExecResult> {
-	const { onData, signal, timeout, cwd } = opts;
+	const { onData, signal, timeout, cwd, user } = opts;
 	return new Promise((resolve, reject) => {
 		const shellCmd = cwd ? `cd ${JSON.stringify(cwd)} && ${command}` : command;
-		const child = spawn("docker", ["exec", name, "sh", "-c", shellCmd], {
+		const execArgs = ["exec", ...(user ? ["--user", user] : []), name, "sh", "-c", shellCmd];
+		const child = spawn("docker", execArgs, {
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 		let timedOut = false;
@@ -159,10 +164,11 @@ export function execInContainer(name: string, command: string, opts: ExecOptions
 }
 
 /** Execute a command and capture stdout as a Buffer, rejecting on non-zero exit. */
-export function execCapture(name: string, command: string, cwd?: string): Promise<Buffer> {
+export function execCapture(name: string, command: string, cwd?: string, user?: string): Promise<Buffer> {
 	return new Promise((resolve, reject) => {
 		const shellCmd = cwd ? `cd ${JSON.stringify(cwd)} && ${command}` : command;
-		const child = spawn("docker", ["exec", name, "sh", "-c", shellCmd], {
+		const execArgs = ["exec", ...(user ? ["--user", user] : []), name, "sh", "-c", shellCmd];
+		const child = spawn("docker", execArgs, {
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 		const out: Buffer[] = [];

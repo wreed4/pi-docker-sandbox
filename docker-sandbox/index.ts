@@ -53,6 +53,20 @@ interface SandboxState {
 	image: string;
 	config: ResolvedConfig;
 	projectTrusted: boolean;
+	/** `uid:gid` mapping for docker `--user`, or undefined on non-POSIX hosts. */
+	user?: string;
+}
+
+/**
+ * Resolve the host user's `uid:gid` for docker `--user` mapping so files written
+ * to bind mounts keep host ownership and the container does not run as root.
+ * Returns undefined on platforms without POSIX uid/gid (e.g. Windows).
+ */
+function resolveHostUser(): string | undefined {
+	const getuid = process.getuid?.bind(process);
+	const getgid = process.getgid?.bind(process);
+	if (!getuid || !getgid) return undefined;
+	return `${getuid()}:${getgid()}`;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -124,10 +138,11 @@ export default function (pi: ExtensionAPI) {
 		const { config, projectTrusted } = resolveConfig(ctx);
 		const image = await selectAndBuildImage(ctx, projectTrusted);
 		const name = containerName(ctx.cwd, ctx.sessionManager.getSessionId?.() ?? String(process.pid));
+		const user = resolveHostUser();
 		// Remove any stale container with the same name before launching.
 		await removeContainer(name);
-		await runContainer(name, image, config.mounts, config.env, ctx.cwd);
-		state = { container: name, image, config, projectTrusted };
+		await runContainer(name, image, config.mounts, config.env, ctx.cwd, user);
+		state = { container: name, image, config, projectTrusted, user };
 		ctx.ui.setStatus("docker-sandbox", ctx.ui.theme.fg("accent", `🐳 Sandbox: ${image}`));
 		ctx.ui.notify(`Docker sandbox ready (${image})`, "info");
 	}
@@ -183,7 +198,7 @@ export default function (pi: ExtensionAPI) {
 		...localRead,
 		async execute(id, params, signal, onUpdate, _ctx) {
 			if (ready() && state) {
-				const tool = createReadTool(localCwd, { operations: createContainerReadOps(state.container!) });
+				const tool = createReadTool(localCwd, { operations: createContainerReadOps(state.container!, state.user) });
 				return tool.execute(id, params, signal, onUpdate);
 			}
 			return localRead.execute(id, params, signal, onUpdate);
@@ -194,7 +209,7 @@ export default function (pi: ExtensionAPI) {
 		...localWrite,
 		async execute(id, params, signal, onUpdate, _ctx) {
 			if (ready() && state) {
-				const tool = createWriteTool(localCwd, { operations: createContainerWriteOps(state.container!) });
+				const tool = createWriteTool(localCwd, { operations: createContainerWriteOps(state.container!, state.user) });
 				return tool.execute(id, params, signal, onUpdate);
 			}
 			return localWrite.execute(id, params, signal, onUpdate);
@@ -205,7 +220,7 @@ export default function (pi: ExtensionAPI) {
 		...localEdit,
 		async execute(id, params, signal, onUpdate, _ctx) {
 			if (ready() && state) {
-				const tool = createEditTool(localCwd, { operations: createContainerEditOps(state.container!) });
+				const tool = createEditTool(localCwd, { operations: createContainerEditOps(state.container!, state.user) });
 				return tool.execute(id, params, signal, onUpdate);
 			}
 			return localEdit.execute(id, params, signal, onUpdate);
@@ -217,7 +232,7 @@ export default function (pi: ExtensionAPI) {
 		label: "bash (docker sandbox)",
 		async execute(id, params, signal, onUpdate, _ctx) {
 			if (ready() && state) {
-				const tool = createBashTool(localCwd, { operations: createContainerBashOps(state.container!) });
+				const tool = createBashTool(localCwd, { operations: createContainerBashOps(state.container!, state.user) });
 				return tool.execute(id, params, signal, onUpdate);
 			}
 			return localBash.execute(id, params, signal, onUpdate);
@@ -227,7 +242,7 @@ export default function (pi: ExtensionAPI) {
 	// Route user ! / !! bash commands through the container.
 	pi.on("user_bash", () => {
 		if (!ready() || !state) return; // No container, use local execution.
-		return { operations: createContainerBashOps(state.container!) };
+		return { operations: createContainerBashOps(state.container!, state.user) };
 	});
 
 	// Annotate the cwd line in the system prompt to indicate sandbox execution.
@@ -482,6 +497,7 @@ export default function (pi: ExtensionAPI) {
 			const lines = [
 				`Container: ${state.container}`,
 				`Image: ${state.image}`,
+				`User: ${state.user ?? "(image default)"}`,
 				`Project trusted: ${state.projectTrusted}`,
 				`Mounts:`,
 				...state.config.mounts.map((m) => `  ${m.host} -> ${m.container} (${m.mode})`),

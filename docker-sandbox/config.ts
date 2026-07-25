@@ -131,6 +131,13 @@ function resolveEnvEntry(entry: string): string | null {
 }
 
 /**
+ * Environment variables passed through from the host by default (env var only;
+ * no directories are mounted). `HOME` is included so `~`/`$HOME` resolve inside
+ * the container. Explicit `sandbox.yaml` `env` entries override these.
+ */
+export const DEFAULT_ENV_PASSTHROUGH = ["HOME"];
+
+/**
  * Deep-merge global and project sandbox config with project precedence.
  * Mounts merge by container target; env merges by variable name.
  */
@@ -156,6 +163,8 @@ export function mergeConfig(global: SandboxYaml, project: SandboxYaml): Resolved
 			envByName.set(name, resolved);
 		}
 	};
+	// Defaults first (lowest precedence), then global, then project.
+	addEnv(DEFAULT_ENV_PASSTHROUGH);
 	addEnv(global.env);
 	addEnv(project.env); // project overrides
 
