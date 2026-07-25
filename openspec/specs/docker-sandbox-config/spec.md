@@ -3,9 +3,7 @@
 ## Purpose
 
 Defines the global/project `Dockerfile.sandbox` and `sandbox.yaml` files, their locations, the default shipped base image, the mount and env schema, and the deep-merge (project-overrides-global) resolution rules.
-
 ## Requirements
-
 ### Requirement: Config file locations
 The extension SHALL read a Dockerfile and a YAML config from a global scope and an optional project scope. Global scope SHALL be `~/.pi/agent/extensions/docker-sandbox/` and project scope SHALL be `<cwd>/.pi/docker-sandbox/`, each containing `Dockerfile.sandbox` and `sandbox.yaml`.
 
@@ -60,3 +58,15 @@ The extension SHALL deep-merge global and project `sandbox.yaml` so that non-con
 #### Scenario: Conflict resolution
 - **WHEN** global and project both define the same mount target or env key with different values
 - **THEN** the project value wins
+
+### Requirement: Default HOME env passthrough
+The extension SHALL include `HOME` in the default set of environment variables passed through from the host to the container, so the container's `HOME` defaults to the host user's value (env var only — the home directory is NOT mounted) unless overridden by `sandbox.yaml`. Explicit `env` entries in `sandbox.yaml` (host passthrough by name or literal `NAME=value`) SHALL override this default.
+
+#### Scenario: HOME passed through by default
+- **WHEN** no `sandbox.yaml` `env` entry mentions `HOME`
+- **THEN** the container receives `HOME` set to the host user's home directory value as an environment variable, without bind-mounting that directory
+
+#### Scenario: HOME override respected
+- **WHEN** `sandbox.yaml` `env` includes a literal `HOME=/custom/home` or a passthrough that resolves differently
+- **THEN** the configured value takes precedence over the default `HOME` passthrough
+
