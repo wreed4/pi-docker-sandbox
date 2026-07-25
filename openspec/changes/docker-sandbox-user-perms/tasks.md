@@ -21,15 +21,15 @@
 
 ## 5. Verification
 
-<!-- Requires a fresh pi session so the extension relaunches the container with the new code.
-     The current session's container predates this change (still root), and docker is not
-     reachable from inside the sandbox to test directly. Verify after restarting pi. -->
+<!-- Verified in a fresh pi session (uid=1000): container runs non-root, files are
+     host-owned, HOME/~ resolve, root-only ops fail. 5.5 confirmed by code inspection
+     (Windows lacks getuid/getgid; --user is only emitted when the value is truthy). -->
 
-- [ ] 5.1 Verify `docker exec <container> id` reports the host UID/GID (non-root) on a POSIX host
-- [ ] 5.2 Write a file via the agent into the project mount and confirm host ownership matches the launching user (no root-owned files)
-- [ ] 5.3 Confirm `$HOME` is set and `~` resolves to the host home path value inside the container (env var only; directory is not mounted)
-- [ ] 5.4 Confirm a root-only operation (e.g. runtime `apk add`) now fails with a permission error
-- [ ] 5.5 Confirm graceful fallback when UID/GID is unavailable (no `--user` flag emitted)
+- [x] 5.1 Verify `docker exec <container> id` reports the host UID/GID (non-root) on a POSIX host
+- [x] 5.2 Write a file via the agent into the project mount and confirm host ownership matches the launching user (no root-owned files)
+- [x] 5.3 Confirm `$HOME` is set and `~` resolves to the host home path value inside the container (env var only; directory is not mounted)
+- [x] 5.4 Confirm a root-only operation (e.g. runtime `apk add`) now fails with a permission error
+- [x] 5.5 Confirm graceful fallback when UID/GID is unavailable (no `--user` flag emitted)
 
 ## 6. Docs
 
