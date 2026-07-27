@@ -13,7 +13,6 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
-	CONFIG_DIR_NAME,
 	createBashTool,
 	createEditTool,
 	createReadTool,
@@ -27,7 +26,6 @@ import {
 	parseSandboxYaml,
 	projectPaths,
 	type ResolvedConfig,
-	type ScopePaths,
 	validateProjectDockerfile,
 } from "./config.ts";
 import {
@@ -284,226 +282,155 @@ export default function (pi: ExtensionAPI) {
 		return null; // approved
 	}
 
-	function readTextFile(path: string): string {
-		return existsSync(path) ? readFileSync(path, "utf-8") : "";
+	function readFileOrMissing(path: string): string {
+		return existsSync(path) ? readFileSync(path, "utf-8") || "(empty)" : "(none — file does not exist)";
 	}
 
-	// --- Read tools (no approval) ---
+	// --- view (no approval): all sandbox info in one call ---
 
-	function registerReadFileTool(name: string, label: string, desc: string, getPath: (ctx: ExtensionContext) => string) {
-		pi.registerTool({
-			name,
-			label,
-			description: desc,
-			parameters: Type.Object({}),
-			async execute(_id, _params, _signal, _onUpdate, ctx) {
-				const path = getPath(ctx);
-				if (!existsSync(path)) {
-					return { content: [{ type: "text", text: `File does not exist: ${path}` }], details: undefined };
-				}
-				return { content: [{ type: "text", text: readTextFile(path) }], details: undefined };
-			},
-		});
-	}
-
-	registerReadFileTool(
-		"sandbox_read_global_dockerfile",
-		"read global Dockerfile",
-		"Read the global Docker sandbox Dockerfile (~/.pi/agent/extensions/docker-sandbox/Dockerfile.sandbox).",
-		() => globalPaths().dockerfile,
-	);
-	registerReadFileTool(
-		"sandbox_read_project_dockerfile",
-		"read project Dockerfile",
-		`Read the project Docker sandbox Dockerfile (<cwd>/${CONFIG_DIR_NAME}/docker-sandbox/Dockerfile.sandbox).`,
-		(ctx) => projectPaths(ctx.cwd).dockerfile,
-	);
-	registerReadFileTool(
-		"sandbox_read_global_yaml",
-		"read global sandbox.yaml",
-		"Read the global Docker sandbox config (~/.pi/agent/extensions/docker-sandbox/sandbox.yaml).",
-		() => globalPaths().yaml,
-	);
-	registerReadFileTool(
-		"sandbox_read_project_yaml",
-		"read project sandbox.yaml",
-		`Read the project Docker sandbox config (<cwd>/${CONFIG_DIR_NAME}/docker-sandbox/sandbox.yaml).`,
-		(ctx) => projectPaths(ctx.cwd).yaml,
-	);
-
-	// --- Edit tools (approval → rebuild/relaunch) ---
-
-	interface EditToolSpec {
-		name: string;
-		label: string;
-		description: string;
-		getPaths: (ctx: ExtensionContext) => ScopePaths;
-		file: "dockerfile" | "yaml";
-		scope: "base" | "project";
-	}
-
-	function registerEditTool(spec: EditToolSpec) {
-		pi.registerTool({
-			name: spec.name,
-			label: spec.label,
-			description: spec.description,
-			parameters: Type.Object({
-				content: Type.String({ description: "The full new file contents." }),
-			}),
-			async execute(_id, params, _signal, _onUpdate, ctx) {
-				const paths = spec.getPaths(ctx);
-				const target = spec.file === "dockerfile" ? paths.dockerfile : paths.yaml;
-
-				// Validate a project Dockerfile before doing anything destructive.
-				if (spec.file === "dockerfile" && spec.scope === "project") {
-					const err = validateProjectDockerfile(params.content);
-					if (err) return { content: [{ type: "text", text: err }], isError: true };
-				}
-
-				const refusal = await approveMutation(
-					ctx,
-					`Edit ${spec.label}`,
-					`Write ${target} and ${spec.file === "dockerfile" ? "rebuild + relaunch" : "relaunch"} the sandbox container?`,
-				);
-				if (refusal) return refusal;
-
-				if (!existsSync(paths.dir)) {
-					const { mkdirSync } = await import("node:fs");
-					mkdirSync(paths.dir, { recursive: true });
-				}
-				writeFileSync(target, params.content, "utf-8");
-
-				try {
-					if (spec.file === "dockerfile") {
-						await rebuildAndRelaunch(ctx, spec.scope);
-					} else {
-						await relaunchContainer(ctx);
-					}
-				} catch (e) {
-					const msg = e instanceof Error ? e.message : String(e);
-					return { content: [{ type: "text", text: `Wrote ${target} but relaunch failed: ${msg}` }], isError: true };
-				}
-
-				return {
-					content: [
-						{
-							type: "text",
-							text: `Wrote ${target} and ${spec.file === "dockerfile" ? "rebuilt + relaunched" : "relaunched"} the sandbox container.`,
-						},
-					],
-					details: undefined,
-				};
-			},
-		});
-	}
-
-	registerEditTool({
-		name: "sandbox_edit_global_dockerfile",
-		label: "edit global Dockerfile",
-		description:
-			"Overwrite the global Docker sandbox Dockerfile, then rebuild the base image and relaunch the container. Requires user approval.",
-		getPaths: () => globalPaths(),
-		file: "dockerfile",
-		scope: "base",
-	});
-	registerEditTool({
-		name: "sandbox_edit_project_dockerfile",
-		label: "edit project Dockerfile",
-		description:
-			"Overwrite the project Docker sandbox Dockerfile (must `FROM pi-sandbox-base`), then rebuild the project image and relaunch. Requires user approval.",
-		getPaths: (ctx) => projectPaths(ctx.cwd),
-		file: "dockerfile",
-		scope: "project",
-	});
-	registerEditTool({
-		name: "sandbox_edit_global_yaml",
-		label: "edit global sandbox.yaml",
-		description:
-			"Overwrite the global sandbox.yaml (mounts + env), then relaunch the container (no rebuild). Requires user approval.",
-		getPaths: () => globalPaths(),
-		file: "yaml",
-		scope: "base",
-	});
-	registerEditTool({
-		name: "sandbox_edit_project_yaml",
-		label: "edit project sandbox.yaml",
-		description:
-			"Overwrite the project sandbox.yaml (mounts + env), then relaunch the container (no rebuild). Requires user approval.",
-		getPaths: (ctx) => projectPaths(ctx.cwd),
-		file: "yaml",
-		scope: "project",
-	});
-
-	// --- Explicit rebuild tools (approval → rebuild + relaunch) ---
-
-	function registerRebuildTool(name: string, label: string, desc: string, scope: "base" | "project") {
-		pi.registerTool({
-			name,
-			label,
-			description: desc,
-			parameters: Type.Object({}),
-			async execute(_id, _params, _signal, _onUpdate, ctx) {
-				const refusal = await approveMutation(ctx, label, `Rebuild the ${scope} image and relaunch the sandbox?`);
-				if (refusal) return refusal;
-				try {
-					await rebuildAndRelaunch(ctx, scope);
-				} catch (e) {
-					const msg = e instanceof Error ? e.message : String(e);
-					return { content: [{ type: "text", text: `Rebuild failed: ${msg}` }], isError: true };
-				}
-				return { content: [{ type: "text", text: `Rebuilt the ${scope} image and relaunched the sandbox.` }], details: undefined };
-			},
-		});
-	}
-
-	registerRebuildTool(
-		"rebuild_base",
-		"rebuild base image",
-		"Force-rebuild the base sandbox image (pi-sandbox-base:latest) and relaunch the container. Requires user approval.",
-		"base",
-	);
-	registerRebuildTool(
-		"rebuild_project",
-		"rebuild project image",
-		"Force-rebuild the per-project sandbox image and relaunch the container. Requires user approval.",
-		"project",
-	);
-
-	// --- Prompt metadata so the model knows these tools exist ---
-	// registerTool merges prompt metadata; add a lightweight informational tool
-	// carrying the promptGuidelines. Instead, attach guidelines to an existing
-	// read tool that is always available.
 	pi.registerTool({
-		name: "sandbox_info",
-		label: "sandbox info",
-		description: "Show a summary of the current Docker sandbox (image, mounts, env, trust).",
-		promptSnippet: "Inspect and evolve the Docker sandbox (read/edit Dockerfiles and sandbox.yaml, rebuild images)",
+		name: "view",
+		label: "view sandbox",
+		description:
+			"Show everything about the current Docker sandbox in one call: runtime state (container, image, user, trust, mounts, env) plus the full contents of the global and project Dockerfile.sandbox and sandbox.yaml. Non-mutating; no approval required.",
+		promptSnippet: "Inspect and evolve the Docker sandbox (view state/config, edit Dockerfiles and sandbox.yaml, reload)",
 		promptGuidelines: [
 			"All bash/read/write/edit run inside a Docker sandbox container; only mounted host paths are visible.",
-			"Use sandbox_read_* tools to inspect the global/project Dockerfile.sandbox and sandbox.yaml (no approval needed).",
-			"Use sandbox_edit_* tools to change them: editing a Dockerfile rebuilds+relaunches; editing sandbox.yaml relaunches only. Use rebuild_base/rebuild_project to force a rebuild.",
+			"Use `view` to inspect runtime state and the global/project Dockerfile.sandbox and sandbox.yaml in a single call (no approval needed).",
+			"Use `edit` (scope: global|project, file: dockerfile|yaml, content) to change config: editing a Dockerfile rebuilds+relaunches; editing sandbox.yaml relaunches only.",
+			"Use `reload` to force-rebuild the base image (and the project image when a project Dockerfile exists) and relaunch.",
 			"Project Dockerfile.sandbox must `FROM pi-sandbox-base`.",
-			"sandbox_edit_* and rebuild_* tools require interactive user approval and are declined in headless (print/JSON) sessions.",
+			"`edit` and `reload` require interactive user approval and are declined in headless (print/JSON) sessions; `view` is always available.",
 		],
 		parameters: Type.Object({}),
 		async execute(_id, _params, _signal, _onUpdate, ctx) {
+			const gp = globalPaths();
+			const pp = projectPaths(ctx.cwd);
+
+			const stateLines: string[] = [];
 			if (!ready() || !state) {
 				const err = await dockerAvailable();
-				return {
-					content: [{ type: "text", text: err ? `Sandbox inactive: ${err}` : "Sandbox not yet started." }],
-					details: undefined,
-				};
+				stateLines.push(err ? `Sandbox inactive: ${err}` : "Sandbox not yet started.");
+			} else {
+				stateLines.push(
+					`Container: ${state.container}`,
+					`Image: ${state.image}`,
+					`User: ${state.user ?? "(image default)"}`,
+					`Project trusted: ${state.projectTrusted}`,
+					`Mounts:`,
+					...state.config.mounts.map((m) => `  ${m.host} -> ${m.container} (${m.mode})`),
+					`Env (names): ${state.config.env.map((e) => e.slice(0, e.indexOf("="))).join(", ") || "(none)"}`,
+				);
 			}
-			const lines = [
-				`Container: ${state.container}`,
-				`Image: ${state.image}`,
-				`User: ${state.user ?? "(image default)"}`,
-				`Project trusted: ${state.projectTrusted}`,
-				`Mounts:`,
-				...state.config.mounts.map((m) => `  ${m.host} -> ${m.container} (${m.mode})`),
-				`Env (names): ${state.config.env.map((e) => e.slice(0, e.indexOf("="))).join(", ") || "(none)"}`,
-			];
-			return { content: [{ type: "text", text: lines.join("\n") }], details: undefined };
+
+			const text = [
+				"# Sandbox state",
+				stateLines.join("\n"),
+				"",
+				`# Global Dockerfile (${gp.dockerfile})`,
+				readFileOrMissing(gp.dockerfile),
+				"",
+				`# Global sandbox.yaml (${gp.yaml})`,
+				readFileOrMissing(gp.yaml),
+				"",
+				`# Project Dockerfile (${pp.dockerfile})`,
+				readFileOrMissing(pp.dockerfile),
+				"",
+				`# Project sandbox.yaml (${pp.yaml})`,
+				readFileOrMissing(pp.yaml),
+			].join("\n");
+
+			return { content: [{ type: "text", text }], details: undefined };
+		},
+	});
+
+	// --- edit (approval → rebuild/relaunch) ---
+
+	pi.registerTool({
+		name: "edit",
+		label: "edit sandbox config",
+		description:
+			"Overwrite a Docker sandbox config file. `scope` is global or project; `file` is dockerfile or yaml. Editing a Dockerfile rebuilds the affected image and relaunches; editing sandbox.yaml relaunches only. A project Dockerfile must `FROM pi-sandbox-base`. Requires user approval.",
+		parameters: Type.Object({
+			scope: Type.Union([Type.Literal("global"), Type.Literal("project")], {
+				description: "Which config to edit: the global (base) config or the per-project config.",
+			}),
+			file: Type.Union([Type.Literal("dockerfile"), Type.Literal("yaml")], {
+				description: "Which file to edit: the Dockerfile.sandbox or sandbox.yaml.",
+			}),
+			content: Type.String({ description: "The full new file contents." }),
+		}),
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			const paths = params.scope === "global" ? globalPaths() : projectPaths(ctx.cwd);
+			const buildScope: "base" | "project" = params.scope === "global" ? "base" : "project";
+			const target = params.file === "dockerfile" ? paths.dockerfile : paths.yaml;
+
+			// Validate a project Dockerfile before doing anything destructive.
+			if (params.file === "dockerfile" && params.scope === "project") {
+				const err = validateProjectDockerfile(params.content);
+				if (err) return { content: [{ type: "text", text: err }], isError: true };
+			}
+
+			const refusal = await approveMutation(
+				ctx,
+				`Edit ${params.scope} ${params.file}`,
+				`Write ${target} and ${params.file === "dockerfile" ? "rebuild + relaunch" : "relaunch"} the sandbox container?`,
+			);
+			if (refusal) return refusal;
+
+			if (!existsSync(paths.dir)) {
+				const { mkdirSync } = await import("node:fs");
+				mkdirSync(paths.dir, { recursive: true });
+			}
+			writeFileSync(target, params.content, "utf-8");
+
+			try {
+				if (params.file === "dockerfile") {
+					await rebuildAndRelaunch(ctx, buildScope);
+				} else {
+					await relaunchContainer(ctx);
+				}
+			} catch (e) {
+				const msg = e instanceof Error ? e.message : String(e);
+				return { content: [{ type: "text", text: `Wrote ${target} but relaunch failed: ${msg}` }], isError: true };
+			}
+
+			return {
+				content: [
+					{
+						type: "text",
+						text: `Wrote ${target} and ${params.file === "dockerfile" ? "rebuilt + relaunched" : "relaunched"} the sandbox container.`,
+					},
+				],
+				details: undefined,
+			};
+		},
+	});
+
+	// --- reload (approval → force rebuild + relaunch) ---
+
+	pi.registerTool({
+		name: "reload",
+		label: "reload sandbox",
+		description:
+			"Force-rebuild the base sandbox image, additionally rebuild the project image when a project Dockerfile.sandbox exists, then relaunch the container. Requires user approval.",
+		parameters: Type.Object({}),
+		async execute(_id, _params, _signal, _onUpdate, ctx) {
+			const refusal = await approveMutation(
+				ctx,
+				"Reload sandbox",
+				"Force-rebuild the base image (and project image if present) and relaunch the sandbox?",
+			);
+			if (refusal) return refusal;
+			try {
+				// scope "base" rebuilds the base and, when a project Dockerfile exists,
+				// the derived project image too, then relaunches.
+				await rebuildAndRelaunch(ctx, "base");
+			} catch (e) {
+				const msg = e instanceof Error ? e.message : String(e);
+				return { content: [{ type: "text", text: `Reload failed: ${msg}` }], isError: true };
+			}
+			return { content: [{ type: "text", text: "Rebuilt the sandbox image(s) and relaunched the container." }], details: undefined };
 		},
 	});
 }

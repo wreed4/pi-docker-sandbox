@@ -100,12 +100,11 @@ ownership** — no `sudo` needed to edit or delete them afterwards.
 The extension exposes tools that run on the **host** (never in the container) so the
 agent can inspect and evolve the sandbox:
 
-- `sandbox_read_*` — read the global/project Dockerfile or `sandbox.yaml` (no approval).
-- `sandbox_edit_*` — overwrite them (**requires approval**):
+- `view` — show everything in one call: runtime state (container, image, user, trust, mounts, env) plus the full contents of the global and project `Dockerfile.sandbox` and `sandbox.yaml` (no approval).
+- `edit` — overwrite a config file (**requires approval**). Takes `scope` (`global`|`project`) and `file` (`dockerfile`|`yaml`):
   - editing a `Dockerfile.sandbox` rebuilds the image **and** relaunches the container;
   - editing a `sandbox.yaml` relaunches the container only.
-- `rebuild_base` / `rebuild_project` — force a rebuild + relaunch (**requires approval**).
-- `sandbox_info` — summarize the active container, image, mounts, and env.
+- `reload` — force-rebuild the base image (and the project image when a project `Dockerfile.sandbox` exists), then relaunch (**requires approval**).
 
 All mutating tools require **mandatory, non-timeout user approval** in interactive
 sessions. In headless modes (`-p` / JSON) they are **hard-declined** with a helpful
