@@ -286,20 +286,55 @@ export default function (pi: ExtensionAPI) {
 		return existsSync(path) ? readFileSync(path, "utf-8") || "(empty)" : "(none — file does not exist)";
 	}
 
+	// Minimal unified diff (LCS-based) for showing what an edit changed.
+	function unifiedDiff(oldText: string, newText: string): string {
+		if (oldText === newText) return "(no changes)";
+		const a = oldText.length === 0 ? [] : oldText.split("\n");
+		const b = newText.length === 0 ? [] : newText.split("\n");
+		const n = a.length;
+		const m = b.length;
+		// LCS table
+		const lcs: number[][] = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+		for (let i = n - 1; i >= 0; i--) {
+			for (let j = m - 1; j >= 0; j--) {
+				lcs[i][j] = a[i] === b[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
+			}
+		}
+		const out: string[] = [];
+		let i = 0;
+		let j = 0;
+		while (i < n && j < m) {
+			if (a[i] === b[j]) {
+				out.push(`  ${a[i]}`);
+				i++;
+				j++;
+			} else if (lcs[i + 1][j] >= lcs[i][j + 1]) {
+				out.push(`- ${a[i]}`);
+				i++;
+			} else {
+				out.push(`+ ${b[j]}`);
+				j++;
+			}
+		}
+		while (i < n) out.push(`- ${a[i++]}`);
+		while (j < m) out.push(`+ ${b[j++]}`);
+		return out.join("\n");
+	}
+
 	// --- view (no approval): all sandbox info in one call ---
 
 	pi.registerTool({
 		name: "sandbox_view",
 		label: "view sandbox",
 		description:
-			"Show everything about the current Docker sandbox in one call: runtime state (container, image, user, trust, mounts, env) plus the full contents of the global and project Dockerfile.sandbox and sandbox.yaml. Non-mutating; no approval required.",
-		promptSnippet: "Inspect and evolve the Docker sandbox (view state/config, edit Dockerfiles and sandbox.yaml, reload)",
+			"Show everything about the current Docker sandbox in one call: runtime state (container, image, user, trust, mounts, env) plus the current global and project Dockerfile and config contents. Non-mutating; no approval required.",
+		promptSnippet: "Inspect and evolve the Docker sandbox (view state/config, edit Dockerfiles and config, reload)",
 		promptGuidelines: [
 			"All bash/read/write/edit run inside a Docker sandbox container; only mounted host paths are visible.",
-			"Use `sandbox_view` to inspect runtime state and the global/project Dockerfile.sandbox and sandbox.yaml in a single call (no approval needed).",
-			"Use `sandbox_edit` (scope: global|project, file: dockerfile|yaml, content) to change config: editing a Dockerfile rebuilds+relaunches; editing sandbox.yaml relaunches only.",
+			"Use `sandbox_view` to inspect runtime state and the global/project Dockerfile and config in a single call (no approval needed).",
+			"Use `sandbox_edit` (scope: global|project, file: dockerfile|yaml, content) to change config: editing a Dockerfile rebuilds+relaunches; editing the yaml config relaunches only.",
 			"Use `sandbox_reload` to force-rebuild the base image (and the project image when a project Dockerfile exists) and relaunch.",
-			"Project Dockerfile.sandbox must `FROM pi-sandbox-base`.",
+			"A project Dockerfile must `FROM pi-sandbox-base`.",
 			"`sandbox_edit` and `sandbox_reload` require interactive user approval and are declined in headless (print/JSON) sessions; `sandbox_view` is always available.",
 		],
 		parameters: Type.Object({}),
@@ -327,16 +362,16 @@ export default function (pi: ExtensionAPI) {
 				"# Sandbox state",
 				stateLines.join("\n"),
 				"",
-				`# Global Dockerfile (${gp.dockerfile})`,
+				"# Global Dockerfile",
 				readFileOrMissing(gp.dockerfile),
 				"",
-				`# Global sandbox.yaml (${gp.yaml})`,
+				"# Global config (yaml)",
 				readFileOrMissing(gp.yaml),
 				"",
-				`# Project Dockerfile (${pp.dockerfile})`,
+				"# Project Dockerfile",
 				readFileOrMissing(pp.dockerfile),
 				"",
-				`# Project sandbox.yaml (${pp.yaml})`,
+				"# Project config (yaml)",
 				readFileOrMissing(pp.yaml),
 			].join("\n");
 
@@ -350,13 +385,13 @@ export default function (pi: ExtensionAPI) {
 		name: "sandbox_edit",
 		label: "edit sandbox config",
 		description:
-			"Overwrite a Docker sandbox config file. `scope` is global or project; `file` is dockerfile or yaml. Editing a Dockerfile rebuilds the affected image and relaunches; editing sandbox.yaml relaunches only. A project Dockerfile must `FROM pi-sandbox-base`. Requires user approval.",
+			"Overwrite a Docker sandbox config. `scope` is global or project; `file` is dockerfile or yaml. Editing a Dockerfile rebuilds the affected image and relaunches; editing the yaml config relaunches only. A project Dockerfile must `FROM pi-sandbox-base`. Shows a diff of what changed. Requires user approval.",
 		parameters: Type.Object({
 			scope: Type.Union([Type.Literal("global"), Type.Literal("project")], {
-				description: "Which config to edit: the global (base) config or the per-project config.",
+				description: "Which config to edit: the global (base) sandbox or the per-project sandbox.",
 			}),
 			file: Type.Union([Type.Literal("dockerfile"), Type.Literal("yaml")], {
-				description: "Which file to edit: the Dockerfile.sandbox or sandbox.yaml.",
+				description: "Which part to edit: the Dockerfile (image) or the yaml config (mounts/env).",
 			}),
 			content: Type.String({ description: "The full new file contents." }),
 		}),
@@ -374,7 +409,7 @@ export default function (pi: ExtensionAPI) {
 			const refusal = await approveMutation(
 				ctx,
 				`Edit ${params.scope} ${params.file}`,
-				`Write ${target} and ${params.file === "dockerfile" ? "rebuild + relaunch" : "relaunch"} the sandbox container?`,
+				`Update the ${params.scope} ${params.file} and ${params.file === "dockerfile" ? "rebuild + relaunch" : "relaunch"} the sandbox container?`,
 			);
 			if (refusal) return refusal;
 
@@ -382,6 +417,8 @@ export default function (pi: ExtensionAPI) {
 				const { mkdirSync } = await import("node:fs");
 				mkdirSync(paths.dir, { recursive: true });
 			}
+			const previous = existsSync(target) ? readFileSync(target, "utf-8") : "";
+			const diff = unifiedDiff(previous, params.content);
 			writeFileSync(target, params.content, "utf-8");
 
 			try {
@@ -392,14 +429,20 @@ export default function (pi: ExtensionAPI) {
 				}
 			} catch (e) {
 				const msg = e instanceof Error ? e.message : String(e);
-				return { content: [{ type: "text", text: `Wrote ${target} but relaunch failed: ${msg}` }], isError: true };
+				return {
+					content: [
+						{ type: "text", text: `Updated the ${params.scope} ${params.file} but relaunch failed: ${msg}\n\n${diff}` },
+					],
+					isError: true,
+				};
 			}
 
+			const action = params.file === "dockerfile" ? "rebuilt + relaunched" : "relaunched";
 			return {
 				content: [
 					{
 						type: "text",
-						text: `Wrote ${target} and ${params.file === "dockerfile" ? "rebuilt + relaunched" : "relaunched"} the sandbox container.`,
+						text: `Updated the ${params.scope} ${params.file} and ${action} the sandbox container.\n\n${diff}`,
 					},
 				],
 				details: undefined,
@@ -413,7 +456,7 @@ export default function (pi: ExtensionAPI) {
 		name: "sandbox_reload",
 		label: "reload sandbox",
 		description:
-			"Force-rebuild the base sandbox image, additionally rebuild the project image when a project Dockerfile.sandbox exists, then relaunch the container. Requires user approval.",
+			"Force-rebuild the base sandbox image, additionally rebuild the project image when a project Dockerfile exists, then relaunch the container. Requires user approval.",
 		parameters: Type.Object({}),
 		async execute(_id, _params, _signal, _onUpdate, ctx) {
 			const refusal = await approveMutation(
