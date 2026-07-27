@@ -289,18 +289,18 @@ export default function (pi: ExtensionAPI) {
 	// --- view (no approval): all sandbox info in one call ---
 
 	pi.registerTool({
-		name: "view",
+		name: "sandbox_view",
 		label: "view sandbox",
 		description:
 			"Show everything about the current Docker sandbox in one call: runtime state (container, image, user, trust, mounts, env) plus the full contents of the global and project Dockerfile.sandbox and sandbox.yaml. Non-mutating; no approval required.",
 		promptSnippet: "Inspect and evolve the Docker sandbox (view state/config, edit Dockerfiles and sandbox.yaml, reload)",
 		promptGuidelines: [
 			"All bash/read/write/edit run inside a Docker sandbox container; only mounted host paths are visible.",
-			"Use `view` to inspect runtime state and the global/project Dockerfile.sandbox and sandbox.yaml in a single call (no approval needed).",
-			"Use `edit` (scope: global|project, file: dockerfile|yaml, content) to change config: editing a Dockerfile rebuilds+relaunches; editing sandbox.yaml relaunches only.",
-			"Use `reload` to force-rebuild the base image (and the project image when a project Dockerfile exists) and relaunch.",
+			"Use `sandbox_view` to inspect runtime state and the global/project Dockerfile.sandbox and sandbox.yaml in a single call (no approval needed).",
+			"Use `sandbox_edit` (scope: global|project, file: dockerfile|yaml, content) to change config: editing a Dockerfile rebuilds+relaunches; editing sandbox.yaml relaunches only.",
+			"Use `sandbox_reload` to force-rebuild the base image (and the project image when a project Dockerfile exists) and relaunch.",
 			"Project Dockerfile.sandbox must `FROM pi-sandbox-base`.",
-			"`edit` and `reload` require interactive user approval and are declined in headless (print/JSON) sessions; `view` is always available.",
+			"`sandbox_edit` and `sandbox_reload` require interactive user approval and are declined in headless (print/JSON) sessions; `sandbox_view` is always available.",
 		],
 		parameters: Type.Object({}),
 		async execute(_id, _params, _signal, _onUpdate, ctx) {
@@ -347,7 +347,7 @@ export default function (pi: ExtensionAPI) {
 	// --- edit (approval → rebuild/relaunch) ---
 
 	pi.registerTool({
-		name: "edit",
+		name: "sandbox_edit",
 		label: "edit sandbox config",
 		description:
 			"Overwrite a Docker sandbox config file. `scope` is global or project; `file` is dockerfile or yaml. Editing a Dockerfile rebuilds the affected image and relaunches; editing sandbox.yaml relaunches only. A project Dockerfile must `FROM pi-sandbox-base`. Requires user approval.",
@@ -410,7 +410,7 @@ export default function (pi: ExtensionAPI) {
 	// --- reload (approval → force rebuild + relaunch) ---
 
 	pi.registerTool({
-		name: "reload",
+		name: "sandbox_reload",
 		label: "reload sandbox",
 		description:
 			"Force-rebuild the base sandbox image, additionally rebuild the project image when a project Dockerfile.sandbox exists, then relaunch the container. Requires user approval.",
