@@ -76,7 +76,10 @@ export default function (pi: ExtensionAPI) {
 
 	// Populated on session_start once the container is ready.
 	let state: SandboxState | null = null;
-	const ready = () => state?.container != null;
+	// Session-local on/off switch for tool routing. Reset to true at the top of
+	// every session_start; not persisted to disk. See docker-sandbox-toggle spec.
+	let enabled = true;
+	const ready = () => enabled && state?.container != null;
 
 	// ---- Config resolution -------------------------------------------------
 
@@ -165,7 +168,35 @@ export default function (pi: ExtensionAPI) {
 		await relaunchContainer(ctx);
 	}
 
+	// ---- /sandbox:toggle command --------------------------------------------
+
+	/**
+	 * Flip `enabled` for the current session. No-op (with a notification) when
+	 * the sandbox never started, since there is nothing meaningful to pause.
+	 * Never touches the container itself — see design.md decision 3.
+	 */
+	async function toggleSandbox(ctx: ExtensionContext): Promise<void> {
+		if (!state) {
+			ctx.ui.notify("Docker sandbox is not active; nothing to toggle.", "info");
+			return;
+		}
+		enabled = !enabled;
+		if (enabled) {
+			ctx.ui.setStatus("docker-sandbox", ctx.ui.theme.fg("accent", `🐳 Sandbox: ${state.image}`));
+			ctx.ui.notify("Docker sandbox re-enabled; tool calls resume running in the container.", "info");
+		} else {
+			ctx.ui.setStatus("docker-sandbox", ctx.ui.theme.fg("warning", "🐳 Sandbox disabled (host)"));
+			ctx.ui.notify("Docker sandbox disabled; tool calls will run on the host.", "warning");
+		}
+	}
+
+	pi.registerCommand("sandbox:toggle", {
+		description: "Toggle the Docker sandbox on/off for this session, without stopping the container.",
+		handler: async (_args, ctx) => toggleSandbox(ctx),
+	});
+
 	pi.on("session_start", async (_event, ctx) => {
+		enabled = true;
 		ensureDefaultDockerfile();
 		const err = await dockerAvailable();
 		if (err) {
@@ -244,11 +275,16 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	// Annotate the cwd line in the system prompt to indicate sandbox execution.
+	// Re-evaluated fresh on every turn so a mid-session toggle is reflected on
+	// the very next turn (see docker-sandbox-runtime spec, "System prompt
+	// reflects live execution target").
 	pi.on("before_agent_start", (event) => {
-		if (!ready()) return;
+		const annotation = ready()
+			? "(executing inside a Docker sandbox container)"
+			: "(executing directly on the host; the Docker sandbox is currently disabled or unavailable)";
 		const modified = event.systemPrompt.replace(
 			`Current working directory: ${localCwd}`,
-			`Current working directory: ${localCwd} (executing inside a Docker sandbox container)`,
+			`Current working directory: ${localCwd} ${annotation}`,
 		);
 		return { systemPrompt: modified };
 	});
@@ -327,7 +363,7 @@ export default function (pi: ExtensionAPI) {
 		name: "sandbox_view",
 		label: "view sandbox",
 		description:
-			"Show everything about the current Docker sandbox in one call: runtime state (container, image, user, trust, mounts, env) plus the current global and project Dockerfile and config contents. Non-mutating; no approval required.",
+			"Show everything about the current Docker sandbox in one call: runtime state (container, image, user, trust, toggle enabled/disabled, mounts, env) plus the current global and project Dockerfile and config contents. Non-mutating; no approval required.",
 		promptSnippet: "Inspect and evolve the Docker sandbox (view state/config, edit Dockerfiles and config, reload)",
 		promptGuidelines: [
 			"All bash/read/write/edit run inside a Docker sandbox container; only mounted host paths are visible.",
@@ -343,7 +379,7 @@ export default function (pi: ExtensionAPI) {
 			const pp = projectPaths(ctx.cwd);
 
 			const stateLines: string[] = [];
-			if (!ready() || !state) {
+			if (!state) {
 				const err = await dockerAvailable();
 				stateLines.push(err ? `Sandbox inactive: ${err}` : "Sandbox not yet started.");
 			} else {
@@ -352,6 +388,7 @@ export default function (pi: ExtensionAPI) {
 					`Image: ${state.image}`,
 					`User: ${state.user ?? "(image default)"}`,
 					`Project trusted: ${state.projectTrusted}`,
+					`Toggle: ${enabled ? "enabled" : "disabled"}`,
 					`Mounts:`,
 					...state.config.mounts.map((m) => `  ${m.host} -> ${m.container} (${m.mode})`),
 					`Env (names): ${state.config.env.map((e) => e.slice(0, e.indexOf("="))).join(", ") || "(none)"}`,

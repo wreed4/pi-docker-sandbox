@@ -95,12 +95,36 @@ ownership** — no `sudo` needed to edit or delete them afterwards.
 - On platforms without POSIX UID/GID (e.g. Windows), the extension falls back to the
   image's default user.
 
+## Toggling the sandbox on/off
+
+The `/sandbox:toggle` slash command flips the sandbox between **enabled** and
+**disabled** for the current session only:
+
+- **Disabling** stops routing `read`/`write`/`edit`/`bash` and user `!`/`!!` bash
+  through the container — they run directly on the host instead, exactly as if no
+  container were ready. The running container is **left alive** (not stopped or
+  removed), so installed packages, background processes, and any files outside
+  mounted paths are preserved.
+- **Re-enabling** resumes routing tool calls to that same container — no rebuild or
+  relaunch — provided it's still present.
+- The status indicator switches to a distinct disabled representation while off, and
+  is restored to the normal `🐳 Sandbox: <image>` text on re-enable.
+- The system prompt's cwd annotation always reflects the **live** state at the start
+  of every agent turn: it explicitly says whether execution is happening inside the
+  container or directly on the host (including when the sandbox never started or
+  failed to start), so the model is never left to infer this from silence.
+- Toggle state is **session-local only** — it lives in memory, is never written to
+  `sandbox.yaml` or any other config file, and always resets to enabled at the start
+  of a new session.
+- Running `/sandbox:toggle` when the sandbox was never started (e.g. Docker
+  unavailable) reports that the sandbox is not active and does nothing.
+
 ## Host-side tools (approval-gated)
 
 The extension exposes tools that run on the **host** (never in the container) so the
 agent can inspect and evolve the sandbox:
 
-- `sandbox_view` — show everything in one call: runtime state (container, image, user, trust, mounts, env) plus the full contents of the global and project `Dockerfile.sandbox` and `sandbox.yaml` (no approval).
+- `sandbox_view` — show everything in one call: runtime state (container, image, user, trust, toggle enabled/disabled, mounts, env) plus the full contents of the global and project `Dockerfile.sandbox` and `sandbox.yaml` (no approval).
 - `sandbox_edit` — overwrite a config file (**requires approval**). Takes `scope` (`global`|`project`) and `file` (`dockerfile`|`yaml`):
   - editing a `Dockerfile.sandbox` rebuilds the image **and** relaunches the container;
   - editing a `sandbox.yaml` relaunches the container only.
