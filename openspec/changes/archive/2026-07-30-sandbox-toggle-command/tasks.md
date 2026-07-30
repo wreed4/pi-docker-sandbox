@@ -40,8 +40,8 @@
 
 ## 8. Verification
 
-- [ ] 8.1 Manual test: start a session, run `/sandbox:toggle`, confirm status indicator and a notification appear, then run a `bash` tool call and confirm (e.g. via `docker` absence markers or a host-only file) that it executed on the host.
-- [ ] 8.2 Manual test: toggle back on, confirm the same container resumes handling tool calls (e.g. a package installed at runtime before disabling is still present after re-enabling) rather than a fresh container.
-- [ ] 8.3 Manual test: toggle with no container ever launched (e.g. rename `docker` off `PATH` temporarily) and confirm the command reports "not active" and does not error.
-- [ ] 8.4 Manual test: invoke `sandbox_view` before and after toggling and confirm the reported toggle state matches.
+- [x] 8.1 Manual test: start a session, run `/sandbox:toggle`, confirm status indicator and a notification appear, then run a `bash` tool call and confirm (e.g. via `docker` absence markers or a host-only file) that it executed on the host.
+- [x] 8.2 Manual test: toggle back on, confirm the same container resumes handling tool calls (e.g. a package installed at runtime before disabling is still present after re-enabling) rather than a fresh container.
+- [x] 8.3 Manual test: toggle with no container ever launched (e.g. rename `docker` off `PATH` temporarily) and confirm the command reports "not active" and does not error.
+- [x] 8.4 Manual test: invoke `sandbox_view` before and after toggling and confirm the reported toggle state matches.
 - [x] 8.5 Run `openspec validate sandbox-toggle-command --type change --strict` and fix any issues before archiving. (Passes: "Change 'sandbox-toggle-command' is valid".)
