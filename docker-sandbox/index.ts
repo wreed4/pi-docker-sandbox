@@ -386,6 +386,11 @@ export default function (pi: ExtensionAPI) {
 			"Use `sandbox_reload` to force-rebuild the base image (and the project image when a project Dockerfile exists) and relaunch.",
 			"A project Dockerfile must `FROM pi-sandbox-base`.",
 			"`sandbox_edit` and `sandbox_reload` require interactive user approval and are declined in headless (print/JSON) sessions; `sandbox_view` is always available.",
+			'The yaml config (`sandbox_edit` with `file: yaml`) supports three top-level list keys, each optional: ' +
+				'`mounts` — bind mounts as "host:container[:ro|rw]" (mode defaults to rw); ' +
+				'`env` — bare "NAME" passes the real host value through, "NAME=value" sets a literal; ' +
+				'`build_contexts` — named Docker build contexts as "name:/absolute/host/path", each becoming a `docker build --build-context name=path` flag so a Dockerfile can `COPY --from=name . /dest` from that host directory at build time (requires Docker >= 23 / buildx >= 0.8). ' +
+				"Always read the current file via `sandbox_view` first and edit it in place — `sandbox_edit` overwrites the whole file, so omitting an existing key deletes it.",
 		],
 		parameters: Type.Object({}),
 		async execute(_id, _params, _signal, _onUpdate, ctx) {
@@ -440,13 +445,14 @@ export default function (pi: ExtensionAPI) {
 		name: "sandbox_edit",
 		label: "edit sandbox config",
 		description:
-			"Overwrite a Docker sandbox config. `scope` is global or project; `file` is dockerfile or yaml. Editing a Dockerfile rebuilds the affected image and relaunches; editing the yaml config relaunches only. A project Dockerfile must `FROM pi-sandbox-base`. Shows a diff of what changed. Requires user approval.",
+			"Overwrite a Docker sandbox config. `scope` is global or project; `file` is dockerfile or yaml. `content` is the FULL new file contents (this replaces the whole file — read it first via `sandbox_view` and edit in place, don't drop existing keys). Editing a Dockerfile rebuilds the affected image and relaunches; editing the yaml config relaunches only. A project Dockerfile must `FROM pi-sandbox-base`. Shows a diff of what changed. Requires user approval.",
 		parameters: Type.Object({
 			scope: Type.Union([Type.Literal("global"), Type.Literal("project")], {
 				description: "Which config to edit: the global (base) sandbox or the per-project sandbox.",
 			}),
 			file: Type.Union([Type.Literal("dockerfile"), Type.Literal("yaml")], {
-				description: "Which part to edit: the Dockerfile (image) or the yaml config (mounts/env).",
+				description:
+					'Which part to edit: the Dockerfile (image), or the yaml config. The yaml config supports three optional top-level list keys: `mounts` (bind mounts, each "host:container[:ro|rw]", mode defaults to rw), `env` (bare "NAME" passes the host value through, "NAME=value" sets a literal), and `build_contexts` (named Docker build contexts, each "name:/absolute/host/path"; passed to `docker build` as `--build-context name=path` so a Dockerfile can `COPY --from=name . /dest` from that host directory at build time — requires Docker >= 23 / buildx >= 0.8).',
 			}),
 			content: Type.String({ description: "The full new file contents." }),
 		}),

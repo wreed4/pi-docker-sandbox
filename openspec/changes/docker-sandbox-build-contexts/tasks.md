@@ -28,11 +28,18 @@
 - [x] 4.4 Document the Docker/BuildKit version requirement (Docker ≥ 23 / buildx ≥ 0.8) next to the new key in `README.md`
 - [x] 4.5 Update the merge-semantics paragraph in `README.md` (the one describing mounts/env deep-merge) to also mention `build_contexts` merges by name with project precedence
 
-## 5. Verification
+## 5. Tool-facing schema discoverability
 
-- [x] 5.1 Regression: a project/global `sandbox.yaml` with no `build_contexts` key builds identically to before (no `--build-context` flags in the invocation)
-- [x] 5.2 Positive: a project `sandbox.yaml` with a `build_contexts` entry builds successfully and a `COPY --from=<name>` in the project Dockerfile resolves to the declared host path's contents
-- [x] 5.3 Merge: a global `build_contexts` entry and a project `build_contexts` entry with the same `name` but different `path` — project image build uses the project's path
-- [x] 5.4 Validation: a `build_contexts` entry with a relative or non-existent path produces a clear extension-level error, not a raw `docker build` failure
-- [x] 5.5 `sandbox_view` output shows the `Build contexts:` section with correct name/path pairs, and shows an explicit empty state when none are declared
-- [x] 5.6 Confirm the global base image build never includes `--build-context` flags derived from project `sandbox.yaml`, even when a trusted project declares `build_contexts`
+- [x] 5.1 Update `sandbox_edit`'s `file` parameter description to state the `mounts`/`env`/`build_contexts` string syntax inline (not just key names), so the schema is derivable from the tool call schema alone
+- [x] 5.2 Update `sandbox_edit`'s top-level description to clarify `content` replaces the whole file (read-then-edit-in-place, don't drop existing keys)
+- [x] 5.3 Add a `sandbox_view` prompt guideline stating the same `mounts`/`env`/`build_contexts` syntax, so it's present in the system prompt even before any tool call
+- [x] 5.4 Smoke-test that the updated tool text renders correctly and the extension still runs end-to-end (no regression in registration or execution)
+
+## 6. Verification
+
+- [x] 6.1 Regression: a project/global `sandbox.yaml` with no `build_contexts` key builds identically to before (no `--build-context` flags in the invocation)
+- [x] 6.2 Positive: a project `sandbox.yaml` with a `build_contexts` entry builds successfully and a `COPY --from=<name>` in the project Dockerfile resolves to the declared host path's contents
+- [x] 6.3 Merge: a global `build_contexts` entry and a project `build_contexts` entry with the same `name` but different `path` — project image build uses the project's path
+- [x] 6.4 Validation: a `build_contexts` entry with a relative or non-existent path produces a clear extension-level error, not a raw `docker build` failure
+- [x] 6.5 `sandbox_view` output shows the `Build contexts:` section with correct name/path pairs, and shows an explicit empty state when none are declared
+- [x] 6.6 Confirm the global base image build never includes `--build-context` flags derived from project `sandbox.yaml`, even when a trusted project declares `build_contexts`
