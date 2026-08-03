@@ -17,6 +17,14 @@ export interface Mount {
 	mode: "ro" | "rw";
 }
 
+/** A named Docker build context: `docker build --build-context <name>=<path>`. */
+export interface BuildContext {
+	/** Context name, referenced in a Dockerfile as `COPY --from=<name> ...`. */
+	name: string;
+	/** Absolute host directory path. */
+	path: string;
+}
+
 export interface ExecOptions {
 	onData?: (chunk: Buffer) => void;
 	signal?: AbortSignal;
@@ -68,15 +76,23 @@ export async function dockerAvailable(): Promise<string | null> {
 	return null;
 }
 
-/** Build an image from a Dockerfile. Streams build output via onData. */
+/**
+ * Build an image from a Dockerfile. Streams build output via onData.
+ * `contexts` adds one `--build-context <name>=<path>` flag per entry, before
+ * the positional context directory; an empty (default) list adds no flags,
+ * so the invocation is unchanged when no named build contexts are declared.
+ */
 export function buildImage(
 	dockerfilePath: string,
 	tag: string,
 	contextDir: string,
+	contexts: BuildContext[] = [],
 	onData?: (chunk: Buffer) => void,
 ): Promise<void> {
 	return new Promise((resolve, reject) => {
-		const args = ["build", "-f", dockerfilePath, "-t", tag, contextDir];
+		const args = ["build", "-f", dockerfilePath, "-t", tag];
+		for (const c of contexts) args.push("--build-context", `${c.name}=${c.path}`);
+		args.push(contextDir);
 		const child = spawn("docker", args, { stdio: ["ignore", "pipe", "pipe"] });
 		const err: Buffer[] = [];
 		child.stdout.on("data", (d) => onData?.(d));

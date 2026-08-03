@@ -25,12 +25,14 @@ import {
 	mergeConfig,
 	parseSandboxYaml,
 	projectPaths,
+	resolveBuildContexts,
 	type ResolvedConfig,
 	validateProjectDockerfile,
 } from "./config.ts";
 import {
 	BASE_IMAGE_TAG,
 	buildImage,
+	type BuildContext,
 	containerName,
 	dockerAvailable,
 	imageExists,
@@ -96,26 +98,38 @@ export default function (pi: ExtensionAPI) {
 		const mounts: Mount[] = merged.mounts.filter((m) => m.container !== ctx.cwd);
 		mounts.push({ host: ctx.cwd, container: ctx.cwd, mode: "rw" });
 
-		return { config: { mounts, env: merged.env }, projectTrusted: trusted };
+		return { config: { mounts, env: merged.env, buildContexts: merged.buildContexts }, projectTrusted: trusted };
 	}
 
 	// ---- Image selection + build ------------------------------------------
 
-	/** Build the base image if missing (or force). */
+	/**
+	 * Build the base image if missing (or force). The global build only ever
+	 * sees the global scope's `build_contexts` — no project config exists at
+	 * this point, by construction (the base image must be usable standalone).
+	 */
 	async function ensureBaseImage(ctx: ExtensionContext, force = false): Promise<void> {
 		const gp = globalPaths();
 		if (force || !(await imageExists(BASE_IMAGE_TAG))) {
+			const globalYaml = parseSandboxYaml(gp.yaml);
+			const contexts = resolveBuildContexts(globalYaml, "global");
 			ctx.ui.setStatus("docker-sandbox", ctx.ui.theme.fg("accent", "🐳 Building base image…"));
-			await buildImage(gp.dockerfile, BASE_IMAGE_TAG, gp.dir);
+			await buildImage(gp.dockerfile, BASE_IMAGE_TAG, gp.dir, contexts);
 		}
 	}
 
 	/**
 	 * Determine which image to run and build it lazily. Returns the image tag.
 	 * Builds the base first, then a per-project image when a project Dockerfile
-	 * exists (validated to `FROM pi-sandbox-base`).
+	 * exists (validated to `FROM pi-sandbox-base`). `buildContexts` is the
+	 * merged global+project set and is only used for the project build.
 	 */
-	async function selectAndBuildImage(ctx: ExtensionContext, projectTrusted: boolean, force = false): Promise<string> {
+	async function selectAndBuildImage(
+		ctx: ExtensionContext,
+		projectTrusted: boolean,
+		buildContexts: BuildContext[],
+		force = false,
+	): Promise<string> {
 		await ensureBaseImage(ctx, force);
 
 		const pp = projectPaths(ctx.cwd);
@@ -126,7 +140,7 @@ export default function (pi: ExtensionAPI) {
 			const tag = projectImageTag(ctx.cwd);
 			if (force || !(await imageExists(tag))) {
 				ctx.ui.setStatus("docker-sandbox", ctx.ui.theme.fg("accent", "🐳 Building project image…"));
-				await buildImage(pp.dockerfile, tag, pp.dir);
+				await buildImage(pp.dockerfile, tag, pp.dir, buildContexts);
 			}
 			return tag;
 		}
@@ -137,7 +151,7 @@ export default function (pi: ExtensionAPI) {
 
 	async function launchContainer(ctx: ExtensionContext): Promise<void> {
 		const { config, projectTrusted } = resolveConfig(ctx);
-		const image = await selectAndBuildImage(ctx, projectTrusted);
+		const image = await selectAndBuildImage(ctx, projectTrusted, config.buildContexts);
 		const name = containerName(ctx.cwd, ctx.sessionManager.getSessionId?.() ?? String(process.pid));
 		const user = resolveHostUser();
 		// Remove any stale container with the same name before launching.
@@ -157,13 +171,13 @@ export default function (pi: ExtensionAPI) {
 
 	/** Rebuild the image(s) for a scope, then relaunch. */
 	async function rebuildAndRelaunch(ctx: ExtensionContext, scope: "base" | "project"): Promise<void> {
-		const { projectTrusted } = resolveConfig(ctx);
+		const { config, projectTrusted } = resolveConfig(ctx);
 		if (scope === "base") {
 			await ensureBaseImage(ctx, true);
 			// Project image derives from base; rebuild it too when present.
-			await selectAndBuildImage(ctx, projectTrusted, true);
+			await selectAndBuildImage(ctx, projectTrusted, config.buildContexts, true);
 		} else {
-			await selectAndBuildImage(ctx, projectTrusted, true);
+			await selectAndBuildImage(ctx, projectTrusted, config.buildContexts, true);
 		}
 		await relaunchContainer(ctx);
 	}
@@ -363,7 +377,7 @@ export default function (pi: ExtensionAPI) {
 		name: "sandbox_view",
 		label: "view sandbox",
 		description:
-			"Show everything about the current Docker sandbox in one call: runtime state (container, image, user, trust, toggle enabled/disabled, mounts, env) plus the current global and project Dockerfile and config contents. Non-mutating; no approval required.",
+			"Show everything about the current Docker sandbox in one call: runtime state (container, image, user, trust, toggle enabled/disabled, mounts, build contexts, env) plus the current global and project Dockerfile and config contents. Non-mutating; no approval required.",
 		promptSnippet: "Inspect and evolve the Docker sandbox (view state/config, edit Dockerfiles and config, reload)",
 		promptGuidelines: [
 			"All bash/read/write/edit run inside a Docker sandbox container; only mounted host paths are visible.",
@@ -391,6 +405,10 @@ export default function (pi: ExtensionAPI) {
 					`Toggle: ${enabled ? "enabled" : "disabled"}`,
 					`Mounts:`,
 					...state.config.mounts.map((m) => `  ${m.host} -> ${m.container} (${m.mode})`),
+					`Build contexts:`,
+					...(state.config.buildContexts.length > 0
+						? state.config.buildContexts.map((c) => `  ${c.name} -> ${c.path}`)
+						: ["  (none)"]),
 					`Env (names): ${state.config.env.map((e) => e.slice(0, e.indexOf("="))).join(", ") || "(none)"}`,
 				);
 			}

@@ -69,16 +69,39 @@ mounts:
   - "/home/me/.ssh:/root/.ssh:ro"
   - "/data:/data:rw"
 
+# Named Docker build contexts: "name:/absolute/host/path". Available to
+# `docker build` as `--build-context name=path`, letting a Dockerfile do
+# `COPY --from=name . /opt/name` to pull in source from a host directory
+# that is NOT the Dockerfile's own context dir — useful for local-only
+# tools (a sibling repo under active development) that aren't published to
+# a registry and shouldn't be vendored/symlinked into this config directory.
+# Runtime bind mounts don't help here: `mounts:` only attaches at `docker
+# run` time, after any `RUN`/`COPY` build step has already executed.
+# Requires Docker >= 23 / buildx >= 0.8 (the default builder on any current
+# Docker install); older Docker CLIs reject the `--build-context` flag.
+build_contexts:
+  - "hermes:/home/me/dev/pi-ext-hermes"
+
 # Env: bare NAME passes the real host value through; NAME=value is a literal
 env:
   - GITHUB_TOKEN        # passthrough of the host value
   - NODE_ENV=production # literal
 ```
 
+Example Dockerfile usage for the `hermes` build context declared above:
+
+```dockerfile
+COPY --from=hermes . /opt/hermes
+RUN pip install /opt/hermes
+```
+
 Global and project `sandbox.yaml` are **deep-merged with project precedence**: mounts
-merge by container target, env merges by variable name; on conflict the project value
-wins. `HOME` is passed through from the host by default (env var only) so `~` resolves;
-you can override it with an explicit `env` entry.
+merge by container target, env merges by variable name, and `build_contexts` merges by
+name; on conflict the project value wins. `HOME` is passed through from the host by
+default (env var only) so `~` resolves; you can override it with an explicit `env`
+entry. The **global** Dockerfile build only ever sees the global scope's
+`build_contexts` (no project config exists yet at that point); the **project**
+Dockerfile build receives the merged global+project set.
 
 ## User & permissions
 
@@ -124,7 +147,7 @@ The `/sandbox:toggle` slash command flips the sandbox between **enabled** and
 The extension exposes tools that run on the **host** (never in the container) so the
 agent can inspect and evolve the sandbox:
 
-- `sandbox_view` — show everything in one call: runtime state (container, image, user, trust, toggle enabled/disabled, mounts, env) plus the full contents of the global and project `Dockerfile.sandbox` and `sandbox.yaml` (no approval).
+- `sandbox_view` — show everything in one call: runtime state (container, image, user, trust, toggle enabled/disabled, mounts, build contexts, env) plus the full contents of the global and project `Dockerfile.sandbox` and `sandbox.yaml` (no approval).
 - `sandbox_edit` — overwrite a config file (**requires approval**). Takes `scope` (`global`|`project`) and `file` (`dockerfile`|`yaml`):
   - editing a `Dockerfile.sandbox` rebuilds the image **and** relaunches the container;
   - editing a `sandbox.yaml` relaunches the container only.

@@ -7,11 +7,11 @@
  * Each scope may contain `Dockerfile.sandbox` and `sandbox.yaml`.
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { parse as parseYaml } from "yaml";
-import { BASE_IMAGE_TAG, type Mount } from "./docker.ts";
+import { BASE_IMAGE_TAG, type BuildContext, type Mount } from "./docker.ts";
 
 export const CONFIG_SUBDIR = "docker-sandbox";
 export const DOCKERFILE_NAME = "Dockerfile.sandbox";
@@ -28,12 +28,16 @@ export interface SandboxYaml {
 	mounts?: string[];
 	/** Env entries: bare "NAME" (host passthrough) or "NAME=value" (literal). */
 	env?: string[];
+	/** Named Docker build contexts, each "name:path" (path is an absolute host directory). */
+	build_contexts?: string[];
 }
 
 export interface ResolvedConfig {
 	mounts: Mount[];
 	/** Fully resolved "NAME=value" strings ready for `docker run -e`. */
 	env: string[];
+	/** Named build contexts ready for `docker build --build-context`. */
+	buildContexts: BuildContext[];
 }
 
 /** The default base Dockerfile, shipped once and never overwritten. */
@@ -117,6 +121,41 @@ function parseMountSpec(spec: string): Mount | null {
 	return { host, container, mode };
 }
 
+/** Parse a single "name:path" build-context spec, without validation. */
+function parseBuildContextSpec(spec: string): BuildContext | null {
+	const idx = spec.indexOf(":");
+	if (idx <= 0) return null;
+	const name = spec.slice(0, idx).trim();
+	const path = spec.slice(idx + 1).trim();
+	if (!name || !path) return null;
+	return { name, path };
+}
+
+/**
+ * Resolve and validate one scope's `build_contexts` entries. Throws a clear,
+ * scope-labeled error (rather than silently dropping the entry or forwarding
+ * it unvalidated to `docker build`) when an entry is malformed, its path is
+ * not absolute, or its path does not exist as a directory.
+ */
+export function resolveBuildContexts(yaml: SandboxYaml, scope: "global" | "project"): BuildContext[] {
+	const out: BuildContext[] = [];
+	for (const spec of yaml.build_contexts ?? []) {
+		const parsed = parseBuildContextSpec(spec);
+		if (!parsed) {
+			throw new Error(`Invalid ${scope} build_contexts entry "${spec}": expected "name:path".`);
+		}
+		const { name, path } = parsed;
+		if (!isAbsolute(path)) {
+			throw new Error(`Invalid ${scope} build_contexts entry "${name}:${path}": path must be an absolute host path.`);
+		}
+		if (!existsSync(path) || !statSync(path).isDirectory()) {
+			throw new Error(`Invalid ${scope} build_contexts entry "${name}:${path}": path does not exist or is not a directory.`);
+		}
+		out.push({ name, path });
+	}
+	return out;
+}
+
 /** Resolve one env entry into a "NAME=value" literal. */
 function resolveEnvEntry(entry: string): string | null {
 	const eq = entry.indexOf("=");
@@ -139,7 +178,8 @@ export const DEFAULT_ENV_PASSTHROUGH = ["HOME"];
 
 /**
  * Deep-merge global and project sandbox config with project precedence.
- * Mounts merge by container target; env merges by variable name.
+ * Mounts merge by container target; env merges by variable name; build
+ * contexts merge by name.
  */
 export function mergeConfig(global: SandboxYaml, project: SandboxYaml): ResolvedConfig {
 	// Mounts keyed by container target for conflict resolution.
@@ -168,9 +208,15 @@ export function mergeConfig(global: SandboxYaml, project: SandboxYaml): Resolved
 	addEnv(global.env);
 	addEnv(project.env); // project overrides
 
+	// Build contexts keyed by name for conflict resolution.
+	const buildContextsByName = new Map<string, BuildContext>();
+	for (const c of resolveBuildContexts(global, "global")) buildContextsByName.set(c.name, c);
+	for (const c of resolveBuildContexts(project, "project")) buildContextsByName.set(c.name, c); // project overrides
+
 	return {
 		mounts: [...mountsByTarget.values()],
 		env: [...envByName.values()],
+		buildContexts: [...buildContextsByName.values()],
 	};
 }
 
