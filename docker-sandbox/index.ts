@@ -445,7 +445,12 @@ export default function (pi: ExtensionAPI) {
 		name: "sandbox_edit",
 		label: "edit sandbox config",
 		description:
-			"Overwrite a Docker sandbox config. `scope` is global or project; `file` is dockerfile or yaml. `content` is the FULL new file contents (this replaces the whole file — read it first via `sandbox_view` and edit in place, don't drop existing keys). Editing a Dockerfile rebuilds the affected image and relaunches; editing the yaml config relaunches only. A project Dockerfile must `FROM pi-sandbox-base`. Shows a diff of what changed. Requires user approval.",
+			"Overwrite a Docker sandbox config. `scope` is global or project; `file` is dockerfile or yaml. `content` is the FULL new file contents (this replaces the whole file — read it first via `sandbox_view` and edit in place, don't drop existing keys). Editing a Dockerfile rebuilds the affected image and relaunches; editing the yaml config relaunches only. A project Dockerfile must `FROM pi-sandbox-base`. Shows a diff of what changed. Requires user approval. Multiple calls in the same turn are confirmed one at a time, never concurrently.",
+		// Forces the whole tool-call batch to run sequentially whenever this tool
+		// appears in it, so concurrent `ctx.ui.confirm()` calls from this tool (or
+		// `sandbox_reload`) never race for the TUI's single dialog slot — see the
+		// docker-sandbox-sequential-approval change.
+		executionMode: "sequential",
 		parameters: Type.Object({
 			scope: Type.Union([Type.Literal("global"), Type.Literal("project")], {
 				description: "Which config to edit: the global (base) sandbox or the per-project sandbox.",
@@ -517,7 +522,9 @@ export default function (pi: ExtensionAPI) {
 		name: "sandbox_reload",
 		label: "reload sandbox",
 		description:
-			"Force-rebuild the base sandbox image, additionally rebuild the project image when a project Dockerfile exists, then relaunch the container. Requires user approval.",
+			"Force-rebuild the base sandbox image, additionally rebuild the project image when a project Dockerfile exists, then relaunch the container. Requires user approval. Multiple calls in the same turn are confirmed one at a time, never concurrently.",
+		// See the matching comment on `sandbox_edit` above.
+		executionMode: "sequential",
 		parameters: Type.Object({}),
 		async execute(_id, _params, _signal, _onUpdate, ctx) {
 			const refusal = await approveMutation(

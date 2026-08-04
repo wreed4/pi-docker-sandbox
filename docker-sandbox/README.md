@@ -157,6 +157,13 @@ All mutating tools require **mandatory, non-timeout user approval** in interacti
 sessions. In headless modes (`-p` / JSON) they are **hard-declined** with a helpful
 error and perform no mutation.
 
+`sandbox_edit` and `sandbox_reload` declare `executionMode: "sequential"`, so if a
+model batches more than one approval-gated call into the same turn (e.g. two
+`sandbox_edit` calls, or `sandbox_edit` + `sandbox_reload`), pi runs that whole
+batch one call at a time instead of concurrently. Without this, concurrent calls
+would each try to open a confirm dialog at once; only the first renders and the
+rest hang forever waiting on a dialog that never appears.
+
 ## Security notes
 
 - Only explicitly mounted host paths are visible inside the container.
