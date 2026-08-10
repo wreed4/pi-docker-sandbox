@@ -22,7 +22,7 @@ Docker's named additional build contexts (`--build-context <name>=<path>`, Build
 ## Decisions
 
 **1. Schema shape: reuse the `"name:path"` string-list style used by `mounts`.**
-`build_contexts: ["hermes:/home/wreed/Documents/pi-ext-hermes"]`. Alternative considered: a map (`{hermes: /path}`) — rejected to keep the on-disk shape consistent with `mounts`' `host:container[:mode]` strings, which is the existing convention users/agents already read in this file, and to reuse the same parse-a-colon-separated-spec pattern already established for mounts.
+`build_contexts: ["hermes:/home/me/dev/pi-ext-hermes"]`. Alternative considered: a map (`{hermes: /path}`) — rejected to keep the on-disk shape consistent with `mounts`' `host:container[:mode]` strings, which is the existing convention users/agents already read in this file, and to reuse the same parse-a-colon-separated-spec pattern already established for mounts.
 
 **2. Parsing: a `parseBuildContextSpec` sibling to `parseMountSpec`.**
 Split on the first `:`; unlike mounts there is no trailing `:ro|rw` mode suffix to strip, and the path may legitimately contain colons only on non-unix hosts (not a concern here). Validate: the path must be absolute (`path.isAbsolute`) and must exist as a directory (`existsSync` + `statSync().isDirectory()`), mirroring the spirit of existing mount handling (mounts are not currently validated for existence either — see Risks — so this is new, stricter validation introduced specifically for build contexts because a missing/wrong path here fails the *build*, not just a `docker run`, and should fail fast with a clear message rather than surfacing docker's own error text).

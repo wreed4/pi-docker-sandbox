@@ -4,7 +4,7 @@
 The `sandbox.yaml` SHALL support an optional `build_contexts` list of `name:path` entries, each declaring a named Docker build context (for `docker build --build-context`). `path` SHALL be an absolute host filesystem path that exists and is a directory at config-resolution time; an entry failing this validation SHALL produce a clear error rather than being silently dropped or passed through to `docker build` unvalidated.
 
 #### Scenario: Named build context declared
-- **WHEN** `sandbox.yaml` lists `build_contexts: ["hermes:/home/wreed/Documents/pi-ext-hermes"]`
+- **WHEN** `sandbox.yaml` lists `build_contexts: ["hermes:/home/me/dev/pi-ext-hermes"]`
 - **THEN** the extension resolves a build context named `hermes` pointing at that absolute host directory
 
 #### Scenario: Missing key is fully backward compatible
@@ -29,7 +29,7 @@ The extension SHALL deep-merge global and project `sandbox.yaml` so that non-con
 - **THEN** the project value wins
 
 #### Scenario: Build contexts merge additively across scopes
-- **WHEN** global `build_contexts` declares `shared:/opt/shared-tool` and project `build_contexts` declares a different name, e.g. `hermes:/home/wreed/Documents/pi-ext-hermes`
+- **WHEN** global `build_contexts` declares `shared:/opt/shared-tool` and project `build_contexts` declares a different name, e.g. `hermes:/home/me/dev/pi-ext-hermes`
 - **THEN** the project image build receives both named build contexts
 
 #### Scenario: Build context name conflict resolved by project
