@@ -1,11 +1,15 @@
 ## MODIFIED Requirements
 
 ### Requirement: Edit reports a diff of the change
-When a `sandbox_edit` is invoked, the tool SHALL compute a line-level diff between the previous contents (empty if the file did not exist) and the new contents *before* requesting user approval, and SHALL include that diff in the approval confirmation prompt shown to the user. When the edit is approved and applied, the tool SHALL also include the same diff in its result, so the change is visible both at the approval decision point and in the durable record. The diff SHALL be included on both the success result and any result where the write succeeded but the subsequent relaunch or rebuild failed.
+When a `sandbox_edit` is invoked in interactive mode (`ctx.hasUI`), the tool SHALL compute a context-trimmed line-level diff between the previous contents (empty if the file did not exist) and the new contents *before* requesting user approval, using the same diff format pi's built-in `edit` tool uses (changed lines plus a small number of surrounding context lines, with the rest of any unchanged file collapsed rather than printed in full), and SHALL emit that diff via the tool's own live output update (the same `content`/`details` channel used for its final result) before the approval confirmation dialog is shown, so the diff renders in the tool's normal (scrollable) output area rather than inside the confirm dialog body. The confirm dialog body itself stays a short question and does not contain the diff. When the edit is approved and applied, the tool SHALL also include the same diff in its result, so the change is visible both before the approval decision and in the durable record. The diff SHALL be included on both the success result and any result where the write succeeded but the subsequent relaunch or rebuild failed. In headless mode (no UI), no diff is computed or shown before the hard-decline.
 
-#### Scenario: Diff shown in the approval prompt before the file is written
+#### Scenario: Diff shown in the tool output before the file is written
 - **WHEN** a `sandbox_edit` is invoked in interactive mode
-- **THEN** the confirm dialog body includes a line-level diff of the pending change, and the target file is not written until the user approves that dialog
+- **THEN** the tool's output area shows a context-trimmed line-level diff of the pending change before the confirm dialog is answered, the confirm dialog body itself contains only a short question (no diff text), and the target file is not written until the user approves that dialog
+
+#### Scenario: Diff omits unchanged lines far from any change
+- **WHEN** a `sandbox_edit` changes only a small portion of a much larger file
+- **THEN** the diff shown (both in the pre-approval tool output and the result) includes only a few lines of unchanged context immediately before and after each change, with the remaining unchanged lines collapsed rather than printed
 
 #### Scenario: Successful edit shows a diff
 - **WHEN** a `sandbox_edit` is approved and the file is written and the relaunch/rebuild succeeds
@@ -13,12 +17,29 @@ When a `sandbox_edit` is invoked, the tool SHALL compute a line-level diff betwe
 
 #### Scenario: Edit of a previously non-existent file shows additions
 - **WHEN** a `sandbox_edit` writes a file that did not previously exist
-- **THEN** the diff presented in both the approval prompt and the result shows the new contents as added lines
+- **THEN** the diff presented in both the pre-approval tool output and the result shows the new contents as added lines (with no context to trim, since there is no previous content)
 
 #### Scenario: Relaunch failure still shows the diff
 - **WHEN** a `sandbox_edit` writes the file successfully but the subsequent relaunch or rebuild fails
 - **THEN** the tool returns an error result that still includes the diff of what was written
 
 #### Scenario: Declined edit never writes the file
-- **WHEN** the user is shown the diff in the approval prompt and declines
+- **WHEN** the user is shown the diff in the tool output and declines the confirm dialog
 - **THEN** the tool returns without writing the file, and no diff appears in a result other than the decline message
+
+#### Scenario: Headless mode never computes a diff
+- **WHEN** a `sandbox_edit` is invoked in headless mode (no UI)
+- **THEN** the tool hard-declines without reading the previous file contents, computing a diff, emitting an `onUpdate`, or writing the file
+
+## ADDED Requirements
+
+### Requirement: Edit tool-call title identifies scope and file
+`sandbox_edit`'s tool-call title in the transcript SHALL identify the `scope` and `file` arguments it was called with (e.g. "sandbox_edit global dockerfile"), for both the pending call and the completed (or declined) result, instead of showing only the bare tool name. This applies to the title only; the diff/result text rendering is unaffected by this requirement.
+
+#### Scenario: Title distinguishes global from project edits
+- **WHEN** a `sandbox_edit` is called with `scope: "global"` and, separately, another `sandbox_edit` is called with `scope: "project"`
+- **THEN** the tool-call title shown for each identifies its own scope and file, so the two calls are visually distinguishable from the title alone, without reading the text below it
+
+#### Scenario: Title still renders if scope or file is missing or malformed
+- **WHEN** the tool-call title is rendered while arguments are incomplete (e.g. mid-stream) or in any other case where `scope`/`file` cannot be read as strings
+- **THEN** the title still renders (using a placeholder such as "?" for the missing part) rather than throwing or blocking the rest of the tool-call display

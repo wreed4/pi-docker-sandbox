@@ -17,6 +17,7 @@ import {
 	createEditTool,
 	createReadTool,
 	createWriteTool,
+	generateDiffString,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
@@ -336,39 +337,27 @@ export default function (pi: ExtensionAPI) {
 		return existsSync(path) ? readFileSync(path, "utf-8") || "(empty)" : "(none — file does not exist)";
 	}
 
-	// Minimal unified diff (LCS-based) for showing what an edit changed.
-	function unifiedDiff(oldText: string, newText: string): string {
+	// Line-level diff for showing what an edit changed. Reuses the same
+	// context-trimmed diff format the built-in `edit` tool uses (a handful of
+	// lines of context around each change, with "..." collapsing everything
+	// else) instead of dumping the whole file — see docker-sandbox-tools spec.
+	function diffPreview(oldText: string, newText: string): string {
 		if (oldText === newText) return "(no changes)";
-		const a = oldText.length === 0 ? [] : oldText.split("\n");
-		const b = newText.length === 0 ? [] : newText.split("\n");
-		const n = a.length;
-		const m = b.length;
-		// LCS table
-		const lcs: number[][] = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
-		for (let i = n - 1; i >= 0; i--) {
-			for (let j = m - 1; j >= 0; j--) {
-				lcs[i][j] = a[i] === b[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
-			}
-		}
-		const out: string[] = [];
-		let i = 0;
-		let j = 0;
-		while (i < n && j < m) {
-			if (a[i] === b[j]) {
-				out.push(`  ${a[i]}`);
-				i++;
-				j++;
-			} else if (lcs[i + 1][j] >= lcs[i][j + 1]) {
-				out.push(`- ${a[i]}`);
-				i++;
-			} else {
-				out.push(`+ ${b[j]}`);
-				j++;
-			}
-		}
-		while (i < n) out.push(`- ${a[i++]}`);
-		while (j < m) out.push(`+ ${b[j++]}`);
-		return out.join("\n");
+		const { diff } = generateDiffString(oldText, newText);
+		return diff || "(no changes)";
+	}
+
+	// Custom tool-call title for sandbox_edit so the pending/completed call in
+	// the transcript reads e.g. "sandbox_edit global dockerfile" instead of a
+	// bare "sandbox_edit" — otherwise global vs. project edits are indistinguishable
+	// until you read the confirm/result text. Falls back to "?" for either field
+	// if args aren't in the expected shape (defensive only; the tool's own schema
+	// already constrains scope/file to fixed literals).
+	function formatSandboxEditCallTitle(args: unknown, theme: { fg: (color: string, text: string) => string; bold: (text: string) => string }): string {
+		const record = (args ?? {}) as Record<string, unknown>;
+		const scope = typeof record.scope === "string" ? record.scope : "?";
+		const file = typeof record.file === "string" ? record.file : "?";
+		return `${theme.fg("toolTitle", theme.bold("sandbox_edit"))} ${theme.fg("accent", `${scope} ${file}`)}`;
 	}
 
 	// --- view (no approval): all sandbox info in one call ---
@@ -461,7 +450,13 @@ export default function (pi: ExtensionAPI) {
 			}),
 			content: Type.String({ description: "The full new file contents." }),
 		}),
-		async execute(_id, params, _signal, _onUpdate, ctx) {
+		// Custom call title only (scope + file, e.g. "sandbox_edit global dockerfile");
+		// no renderResult override, so the result still falls back to the tool's
+		// default plain-text rendering (the diff text returned from execute).
+		renderCall(args: unknown, theme: { fg: (color: string, text: string) => string; bold: (text: string) => string }) {
+			return { render: () => [formatSandboxEditCallTitle(args, theme)] };
+		},
+		async execute(_id, params, _signal, onUpdate, ctx) {
 			const paths = params.scope === "global" ? globalPaths() : projectPaths(ctx.cwd);
 			const buildScope: "base" | "project" = params.scope === "global" ? "base" : "project";
 			const target = params.file === "dockerfile" ? paths.dockerfile : paths.yaml;
@@ -472,10 +467,22 @@ export default function (pi: ExtensionAPI) {
 				if (err) return { content: [{ type: "text", text: err }], isError: true };
 			}
 
+			// Compute the diff and stream it into the tool's own (scrollable) output
+			// area via onUpdate *before* asking for approval, rather than cramming it
+			// into the fixed-size ctx.ui.confirm body (which can't scroll). Skipped in
+			// headless mode, where approveMutation hard-declines below before any diff
+			// is computed or shown — see docker-sandbox-tools spec.
+			let diff = "";
+			if (ctx.hasUI) {
+				const previous = existsSync(target) ? readFileSync(target, "utf-8") : "";
+				diff = diffPreview(previous, params.content);
+				onUpdate?.({ content: [{ type: "text", text: diff }], details: undefined });
+			}
+
 			const refusal = await approveMutation(
 				ctx,
 				`Edit ${params.scope} ${params.file}`,
-				`Update the ${params.scope} ${params.file} and ${params.file === "dockerfile" ? "rebuild + relaunch" : "relaunch"} the sandbox container?`,
+				`Update the ${params.scope} ${params.file} and ${params.file === "dockerfile" ? "rebuild + relaunch" : "relaunch"} the sandbox container? See the diff shown above.`,
 			);
 			if (refusal) return refusal;
 
@@ -483,8 +490,6 @@ export default function (pi: ExtensionAPI) {
 				const { mkdirSync } = await import("node:fs");
 				mkdirSync(paths.dir, { recursive: true });
 			}
-			const previous = existsSync(target) ? readFileSync(target, "utf-8") : "";
-			const diff = unifiedDiff(previous, params.content);
 			writeFileSync(target, params.content, "utf-8");
 
 			try {
