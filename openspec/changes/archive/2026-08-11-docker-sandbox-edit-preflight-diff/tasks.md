@@ -9,11 +9,11 @@
 
 ## 2. Verification
 
-- [ ] 2.1 Manually trigger `sandbox_edit` for the global yaml with a small content change and confirm the diff appears in the tool's own (scrollable) output area before the confirm dialog is answered, and that the confirm dialog body itself is a short question with no diff text
-- [ ] 2.2 Decline the confirm dialog and confirm the target file is unchanged on disk and no diff appears anywhere except the decline message
-- [ ] 2.3 Approve the confirm dialog and confirm the diff still appears in the final tool result text (transcript), matching what was streamed via `onUpdate` beforehand
-- [ ] 2.4 Trigger `sandbox_edit` against a file that does not yet exist (e.g. first-ever project yaml) and confirm the pre-approval tool output shows the new contents as all-added lines
-- [ ] 2.5 Force a relaunch/rebuild failure after approval (e.g. temporarily invalid Dockerfile content for the project scope, or an unreachable image) and confirm the diff is still present in the resulting error text
-- [ ] 2.6 Re-run in headless mode and confirm the hard-decline still happens with no diff computed, no `onUpdate` call, and no file written
-- [ ] 2.7 Edit a single line deep inside a large Dockerfile (e.g. this repo's global Dockerfile) and confirm the diff shown (pre-approval output and result) includes only a few lines of context around the change, with the rest of the file collapsed (`...`) rather than printed in full, and that there is no perceptible rendering delay/hang before it appears
-- [ ] 2.8 Trigger one `sandbox_edit` with `scope: "global"` and, separately, one with `scope: "project"`, and confirm the tool-call title (both while pending and after decline/approval) reads e.g. "sandbox_edit global dockerfile" / "sandbox_edit project yaml" — distinguishable from the title alone, without reading the text below it (compare against the proposal's screenshot, where both titles were identically "sandbox_edit")
+- [x] 2.1 Manually trigger `sandbox_edit` for the global yaml with a small content change and confirm the diff appears in the tool's own (scrollable) output area before the confirm dialog is answered, and that the confirm dialog body itself is a short question with no diff text
+- [x] 2.2 Decline the confirm dialog and confirm the target file is unchanged on disk and no diff appears anywhere except the decline message
+- [x] 2.3 Approve the confirm dialog and confirm the diff still appears in the final tool result text (transcript), matching what was streamed via `onUpdate` beforehand
+- [x] 2.4 Trigger `sandbox_edit` against a file that does not yet exist (e.g. first-ever project yaml) and confirm the pre-approval tool output shows the new contents as all-added lines
+- [x] 2.5 Force a relaunch/rebuild failure after approval (e.g. temporarily invalid Dockerfile content for the project scope, or an unreachable image) and confirm the diff is still present in the resulting error text
+- [x] 2.6 Re-run in headless mode and confirm the hard-decline still happens with no diff computed, no `onUpdate` call, and no file written
+- [x] 2.7 Edit a single line deep inside a large Dockerfile (e.g. this repo's global Dockerfile) and confirm the diff shown (pre-approval output and result) includes only a few lines of context around the change, with the rest of the file collapsed (`...`) rather than printed in full, and that there is no perceptible rendering delay/hang before it appears
+- [x] 2.8 Trigger one `sandbox_edit` with `scope: "global"` and, separately, one with `scope: "project"`, and confirm the tool-call title (both while pending and after decline/approval) reads e.g. "sandbox_edit global dockerfile" / "sandbox_edit project yaml" — distinguishable from the title alone, without reading the text below it (compare against the proposal's screenshot, where both titles were identically "sandbox_edit")
