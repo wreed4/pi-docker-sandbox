@@ -184,6 +184,12 @@ batch one call at a time instead of concurrently. Without this, concurrent calls
 would each try to open a confirm dialog at once; only the first renders and the
 rest hang forever waiting on a dialog that never appears.
 
+While a confirm dialog is open, the extension emits a `herdr:blocked` event
+(`{ active: true, label }` before the dialog, `{ active: false }` once it
+resolves) on pi's shared event bus, so a terminal multiplexer's pi integration —
+if one is listening — can show the pane as blocked instead of working. This is a
+no-op with no such integration installed.
+
 ## Security notes
 
 - Only explicitly mounted host paths are visible inside the container.

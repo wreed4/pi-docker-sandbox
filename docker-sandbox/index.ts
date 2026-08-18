@@ -333,14 +333,25 @@ export default function (pi: ExtensionAPI) {
 				isError: true,
 			};
 		}
-		const ok = await ctx.ui.confirm(title, body);
-		if (!ok) {
-			return {
-				content: [{ type: "text" as const, text: `User declined: ${title}` }],
-				isError: true,
-			};
+		// Bracket the confirm dialog with a `herdr:blocked` event on the shared
+		// event bus so a terminal multiplexer's pi integration (if listening) can
+		// report this pane as blocked instead of working while the dialog is open.
+		// `pi.events.emit` with no listener attached is a no-op, so this is safe
+		// whether or not that integration is installed. `finally` guarantees the
+		// clear fires even if `ctx.ui.confirm()` throws or the call is cancelled.
+		pi.events.emit("herdr:blocked", { active: true, label: title });
+		try {
+			const ok = await ctx.ui.confirm(title, body);
+			if (!ok) {
+				return {
+					content: [{ type: "text" as const, text: `User declined: ${title}` }],
+					isError: true,
+				};
+			}
+			return null; // approved
+		} finally {
+			pi.events.emit("herdr:blocked", { active: false });
 		}
-		return null; // approved
 	}
 
 	function readFileOrMissing(path: string): string {
