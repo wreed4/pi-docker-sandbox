@@ -70,3 +70,56 @@ The extension SHALL include `HOME` in the default set of environment variables p
 - **WHEN** `sandbox.yaml` `env` includes a literal `HOME=/custom/home` or a passthrough that resolves differently
 - **THEN** the configured value takes precedence over the default `HOME` passthrough
 
+### Requirement: Project config worktree fallback
+When `cwd` is a linked git worktree (not the main worktree), the extension SHALL, independently for `Dockerfile.sandbox` and for `sandbox.yaml`, fall back to reading that file from the main worktree's `<main-worktree>/.pi/docker-sandbox/` directory when the file does not exist at `<cwd>/.pi/docker-sandbox/`. This fallback SHALL only apply when the project is trusted, matching the existing trust gate on project config. The extension SHALL work correctly when `cwd` is not inside a git repository at all (no `.git` anywhere above it) or when `git` is not installed: in both cases the extension SHALL treat `cwd` as not a linked worktree and resolve project config exactly as it does today, with no error, warning, or delay surfaced to the user. The same fail-safe-to-"no fallback" treatment SHALL apply to `cwd` being the main worktree itself and to any `git` command failure.
+
+#### Scenario: Missing local file inherited from main worktree
+- **WHEN** `cwd` is a linked worktree, `<cwd>/.pi/docker-sandbox/sandbox.yaml` does not exist, and `<main-worktree>/.pi/docker-sandbox/sandbox.yaml` exists
+- **THEN** the extension reads and applies the main worktree's `sandbox.yaml` as the project config
+
+#### Scenario: Local file present takes precedence
+- **WHEN** `cwd` is a linked worktree and `<cwd>/.pi/docker-sandbox/sandbox.yaml` exists (regardless of whether the main worktree also has one)
+- **THEN** the extension reads the local `sandbox.yaml` and does not consult the main worktree
+
+#### Scenario: Independent per-file fallback
+- **WHEN** `cwd` is a linked worktree with a local `sandbox.yaml` but no local `Dockerfile.sandbox`, and the main worktree has both files
+- **THEN** the extension uses the local `sandbox.yaml` and the main worktree's `Dockerfile.sandbox`
+
+#### Scenario: Neither location has the file
+- **WHEN** `cwd` is a linked worktree and neither `<cwd>/.pi/docker-sandbox/Dockerfile.sandbox` nor `<main-worktree>/.pi/docker-sandbox/Dockerfile.sandbox` exists
+- **THEN** the extension treats the project Dockerfile as absent, identical to today's behavior with no fallback
+
+#### Scenario: Not a linked worktree
+- **WHEN** `cwd` is a normal checkout or the main worktree of its repository
+- **THEN** the extension never consults another directory and behaves exactly as it did before this fallback existed
+
+#### Scenario: Untrusted project skips fallback
+- **WHEN** the project is not trusted
+- **THEN** the extension does not read project config from either the local directory or the main worktree, per the existing trust gate
+
+#### Scenario: Works outside a git repository
+- **WHEN** `cwd` has no `.git` directory or file anywhere above it (not a git repository at all)
+- **THEN** the extension treats `cwd` as not a linked worktree and resolves project config exactly as it did before this fallback existed, with no error surfaced
+
+#### Scenario: Works when git is not installed
+- **WHEN** the `git` binary is not available on the host
+- **THEN** the extension treats `cwd` as not a linked worktree and resolves project config exactly as it did before this fallback existed, with no error surfaced
+
+#### Scenario: Fallback detection fails safe on other git errors
+- **WHEN** a `git` command errors for any other reason (e.g. permissions, corrupt repo metadata)
+- **THEN** the extension treats `cwd` as not a linked worktree and proceeds with today's behavior (no crash, no fallback)
+
+### Requirement: Writes never redirect to the main worktree
+`sandbox_edit` with `scope: project` SHALL always write to `<cwd>/.pi/docker-sandbox/`, never to a main worktree's config directory, regardless of whether the fallback is currently supplying that file's content from the main worktree.
+
+#### Scenario: Editing an inherited file creates a local override
+- **WHEN** the current effective `sandbox.yaml` is inherited from the main worktree and the agent or user calls `sandbox_edit` with `scope: project, file: yaml`
+- **THEN** the new content is written to `<cwd>/.pi/docker-sandbox/sandbox.yaml`, the main worktree's file is left unchanged, and subsequent reads in this worktree use the new local file instead of the inherited one
+
+### Requirement: Inheritance is visible in sandbox_view
+`sandbox_view` SHALL indicate, for each project file it reports, whether the shown content is local or inherited from the main worktree, including the main worktree's path when inherited.
+
+#### Scenario: Inherited file labeled with source
+- **WHEN** `sandbox_view` reports a project `Dockerfile.sandbox` or `sandbox.yaml` that is being read from the main worktree via this fallback
+- **THEN** the output labels that file as inherited and includes the main worktree path it was read from
+
