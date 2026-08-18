@@ -11,6 +11,7 @@
  */
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	createBashTool,
@@ -27,6 +28,7 @@ import {
 	parseSandboxYaml,
 	projectPaths,
 	resolveBuildContexts,
+	resolveProjectFile,
 	type ResolvedConfig,
 	validateProjectDockerfile,
 } from "./config.ts";
@@ -88,10 +90,13 @@ export default function (pi: ExtensionAPI) {
 
 	function resolveConfig(ctx: ExtensionContext): { config: ResolvedConfig; projectTrusted: boolean } {
 		const gp = globalPaths();
-		const pp = projectPaths(ctx.cwd);
 		const globalYaml = parseSandboxYaml(gp.yaml);
 		const trusted = ctx.isProjectTrusted();
-		const projectYaml = trusted ? parseSandboxYaml(pp.yaml) : {};
+		// Per docker-sandbox-config's worktree fallback requirement: reads the
+		// local project sandbox.yaml, or the main worktree's copy when cwd is a
+		// linked worktree and no local file exists. Only applied when trusted,
+		// matching the existing trust gate.
+		const projectYaml = trusted ? parseSandboxYaml(resolveProjectFile(ctx.cwd, "yaml").path) : {};
 		const merged = mergeConfig(globalYaml, projectYaml);
 
 		// Always same-path bind-mount the project cwd (read-write). This overrides
@@ -133,15 +138,20 @@ export default function (pi: ExtensionAPI) {
 	): Promise<string> {
 		await ensureBaseImage(ctx, force);
 
-		const pp = projectPaths(ctx.cwd);
-		if (projectTrusted && existsSync(pp.dockerfile)) {
-			const contents = readFileSync(pp.dockerfile, "utf-8");
+		// Per docker-sandbox-config's worktree fallback requirement: resolves to
+		// the local project Dockerfile.sandbox, or the main worktree's copy when
+		// cwd is a linked worktree and no local file exists. The build context
+		// directory follows the resolved file so relative COPYs in an inherited
+		// Dockerfile resolve against the main worktree's config dir.
+		const resolvedDockerfile = resolveProjectFile(ctx.cwd, "dockerfile");
+		if (projectTrusted && existsSync(resolvedDockerfile.path)) {
+			const contents = readFileSync(resolvedDockerfile.path, "utf-8");
 			const err = validateProjectDockerfile(contents);
 			if (err) throw new Error(err);
 			const tag = projectImageTag(ctx.cwd);
 			if (force || !(await imageExists(tag))) {
 				ctx.ui.setStatus("docker-sandbox", ctx.ui.theme.fg("accent", "🐳 Building project image…"));
-				await buildImage(pp.dockerfile, tag, pp.dir, buildContexts);
+				await buildImage(resolvedDockerfile.path, tag, dirname(resolvedDockerfile.path), buildContexts);
 			}
 			return tag;
 		}
@@ -384,7 +394,13 @@ export default function (pi: ExtensionAPI) {
 		parameters: Type.Object({}),
 		async execute(_id, _params, _signal, _onUpdate, ctx) {
 			const gp = globalPaths();
-			const pp = projectPaths(ctx.cwd);
+			// Per docker-sandbox-config's worktree fallback requirement: label each
+			// project file's section with its main-worktree source when the shown
+			// content is inherited rather than local, so inheritance is never silent.
+			const resolvedDockerfile = resolveProjectFile(ctx.cwd, "dockerfile");
+			const resolvedYaml = resolveProjectFile(ctx.cwd, "yaml");
+			const sectionHeader = (label: string, resolved: { path: string; source: "local" | "main-worktree" }) =>
+				resolved.source === "main-worktree" ? `${label} (inherited from ${resolved.path})` : label;
 
 			const stateLines: string[] = [];
 			if (!state) {
@@ -417,11 +433,11 @@ export default function (pi: ExtensionAPI) {
 				"# Global config (yaml)",
 				readFileOrMissing(gp.yaml),
 				"",
-				"# Project Dockerfile",
-				readFileOrMissing(pp.dockerfile),
+				sectionHeader("# Project Dockerfile", resolvedDockerfile),
+				readFileOrMissing(resolvedDockerfile.path),
 				"",
-				"# Project config (yaml)",
-				readFileOrMissing(pp.yaml),
+				sectionHeader("# Project config (yaml)", resolvedYaml),
+				readFileOrMissing(resolvedYaml.path),
 			].join("\n");
 
 			return { content: [{ type: "text", text }], details: undefined };

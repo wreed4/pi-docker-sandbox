@@ -7,8 +7,9 @@
  * Each scope may contain `Dockerfile.sandbox` and `sandbox.yaml`.
  */
 
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
 import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { parse as parseYaml } from "yaml";
 import { BASE_IMAGE_TAG, type BuildContext, type Mount } from "./docker.ts";
@@ -78,6 +79,65 @@ export function globalPaths(): ScopePaths {
 export function projectPaths(cwd: string): ScopePaths {
 	const dir = join(cwd, CONFIG_DIR_NAME, CONFIG_SUBDIR);
 	return { dir, dockerfile: join(dir, DOCKERFILE_NAME), yaml: join(dir, YAML_NAME) };
+}
+
+/** Process-lifetime memo of `mainWorktreeRoot` results, keyed by `cwd`. */
+const mainWorktreeRootCache = new Map<string, string | null>();
+
+/**
+ * If `cwd` is inside a *linked* git worktree (not the main worktree), return
+ * the main worktree's root directory. Returns `null` when `cwd` is the main
+ * worktree, when `cwd` is not inside any git repository, when `git` is not
+ * installed, or on any other git error — all fail safe to "no fallback",
+ * so the extension works identically to today outside a git repo.
+ */
+export function mainWorktreeRoot(cwd: string): string | null {
+	const cached = mainWorktreeRootCache.get(cwd);
+	if (cached !== undefined) return cached;
+
+	let result: string | null = null;
+	try {
+		const run = (args: string[]) =>
+			execFileSync("git", args, { cwd, encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+		const gitDir = resolvePath(cwd, run(["rev-parse", "--git-dir"]));
+		const commonDir = resolvePath(cwd, run(["rev-parse", "--git-common-dir"]));
+		if (gitDir !== commonDir) {
+			// Linked worktree: the common dir is `<main-worktree>/.git`.
+			result = dirname(commonDir);
+		}
+	} catch {
+		// Not a git repo, git not installed, or any other git error: fail safe
+		// to "no fallback" so behavior outside a git repo is unchanged.
+		result = null;
+	}
+
+	mainWorktreeRootCache.set(cwd, result);
+	return result;
+}
+
+/**
+ * Resolve the effective path for one project-scope config file, applying the
+ * linked-worktree read fallback: the local file always wins when it exists;
+ * otherwise, when `cwd` is a linked worktree and the main worktree has the
+ * file, its path is returned with `source: "main-worktree"`. Never used for
+ * writes — `sandbox_edit` always writes the local `projectPaths(cwd)` path.
+ */
+export function resolveProjectFile(
+	cwd: string,
+	kind: "dockerfile" | "yaml",
+): { path: string; source: "local" | "main-worktree" } {
+	const local = projectPaths(cwd);
+	const localPath = kind === "dockerfile" ? local.dockerfile : local.yaml;
+	if (existsSync(localPath)) return { path: localPath, source: "local" };
+
+	const mainRoot = mainWorktreeRoot(cwd);
+	if (mainRoot) {
+		const main = projectPaths(mainRoot);
+		const mainPath = kind === "dockerfile" ? main.dockerfile : main.yaml;
+		if (existsSync(mainPath)) return { path: mainPath, source: "main-worktree" };
+	}
+
+	return { path: localPath, source: "local" };
 }
 
 /**

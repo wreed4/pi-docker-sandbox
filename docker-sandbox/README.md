@@ -54,6 +54,26 @@ pi -e ./docker-sandbox
 
 Project-scope config is only honored when the project is **trusted**.
 
+### Linked git worktrees
+
+Project-scope config is gitignored by design (it's machine-local), so a new
+`git worktree add` checkout starts with none. To avoid re-creating it by hand,
+the extension falls back — per file, read-only — to the **main worktree's**
+`.pi/docker-sandbox/` when running from a **linked** worktree and the local
+file doesn't exist yet:
+
+- `Dockerfile.sandbox` and `sandbox.yaml` are each resolved independently: a
+  local file always wins; a missing one falls back to the main worktree's copy
+  of that same file, if it has one.
+- The fallback is read-only. `sandbox_edit` (scope: `project`) always writes to
+  the current worktree's own `.pi/docker-sandbox/`, never to the main
+  worktree — writing a file locally is how a worktree opts out of inheriting
+  it from then on.
+- `sandbox_view` labels an inherited file with the main worktree path it came
+  from, so inheritance is never silent.
+- Outside a git repository, in the main worktree itself, or if `git` isn't
+  installed, this has no effect — behavior is unchanged.
+
 ### Default base Dockerfile
 
 On first run, a default global `Dockerfile.sandbox` is created (`FROM alpine` plus
