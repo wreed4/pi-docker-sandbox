@@ -154,13 +154,29 @@ The `/sandbox:toggle` slash command flips the sandbox between **enabled** and
   is restored to the normal `🐳 Sandbox: <image>` text on re-enable.
 - The system prompt's cwd annotation always reflects the **live** state at the start
   of every agent turn: it explicitly says whether execution is happening inside the
-  container or directly on the host (including when the sandbox never started or
-  failed to start), so the model is never left to infer this from silence.
+  container, on the host, or **blocked** (see below), so the model is never left to
+  infer this from silence.
 - Toggle state is **session-local only** — it lives in memory, is never written to
   `sandbox.yaml` or any other config file, and always resets to enabled at the start
   of a new session.
-- Running `/sandbox:toggle` when the sandbox was never started (e.g. Docker
-  unavailable) reports that the sandbox is not active and does nothing.
+- `/sandbox:toggle` works even when the sandbox was never started (e.g. Docker
+  unavailable): toggling off in that state is the escape hatch out of the blocked
+  state below, and re-enabling with still no container returns to blocked.
+
+## Fail-closed by default
+
+An enabled-but-unready sandbox (container failed to launch, Docker unavailable, or
+mid-relaunch) **fails closed, unconditionally** — there is no config to change this.
+`read`/`write`/`edit`/`bash` and user `!`/`!!` bash all return an error ("refusing to
+fall through to the host") instead of silently running unsandboxed.
+
+- The only opt-out is `/sandbox:toggle`, which disables the sandbox for the rest of
+  the session and runs on the host intentionally — the same command works whether or
+  not a container ever came up.
+- The error text and the system-prompt annotation both name `/sandbox:toggle` as the
+  way out, so an agent hitting the block knows what to do without guessing.
+- This applies equally to headless/orchestrated sessions: a Docker hiccup makes tool
+  calls fail loudly rather than run a build loop on the host unsandboxed.
 
 ## Host-side tools (approval-gated)
 

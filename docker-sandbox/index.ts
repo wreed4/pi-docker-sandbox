@@ -85,6 +85,18 @@ export default function (pi: ExtensionAPI) {
 	// every session_start; not persisted to disk. See docker-sandbox-toggle spec.
 	let enabled = true;
 	const ready = () => enabled && state?.container != null;
+	// Fail-closed check: the sandbox is enabled but no container is running
+	// (launch failed, Docker unavailable, mid-relaunch). In this state tool
+	// calls return an error rather than silently executing on the host — the
+	// only opt-out is an explicit /sandbox:toggle-off. See design.md decision 1.
+	const blocked = () => enabled && state?.container == null;
+	const BLOCKED_MESSAGE =
+		"Docker sandbox: the sandbox is enabled but no container is running, so this call was NOT executed (refusing to fall through to the host). " +
+		"Fix the container problem and relaunch, or run /sandbox:toggle to intentionally run on the host for the rest of this session.";
+	function blockedResult() {
+		if (!blocked()) return null;
+		return { content: [{ type: "text" as const, text: BLOCKED_MESSAGE }], isError: true };
+	}
 
 	// ---- Config resolution -------------------------------------------------
 
@@ -196,22 +208,32 @@ export default function (pi: ExtensionAPI) {
 	// ---- /sandbox:toggle command --------------------------------------------
 
 	/**
-	 * Flip `enabled` for the current session. No-op (with a notification) when
-	 * the sandbox never started, since there is nothing meaningful to pause.
-	 * Never touches the container itself — see design.md decision 3.
+	 * Flip `enabled` for the current session. Works even when no container
+	 * exists: disabling is the explicit escape hatch from the fail-closed
+	 * blocked state, and re-enabling with no container returns to blocked.
+	 * Never touches the container itself.
 	 */
 	async function toggleSandbox(ctx: ExtensionContext): Promise<void> {
-		if (!state) {
-			ctx.ui.notify("Docker sandbox is not active; nothing to toggle.", "info");
-			return;
-		}
 		enabled = !enabled;
 		if (enabled) {
-			ctx.ui.setStatus("docker-sandbox", ctx.ui.theme.fg("accent", `🐳 Sandbox: ${state.image}`));
-			ctx.ui.notify("Docker sandbox re-enabled; tool calls resume running in the container.", "info");
+			if (state?.container) {
+				ctx.ui.setStatus("docker-sandbox", ctx.ui.theme.fg("accent", `🐳 Sandbox: ${state.image}`));
+				ctx.ui.notify("Docker sandbox re-enabled; tool calls resume running in the container.", "info");
+			} else {
+				ctx.ui.setStatus("docker-sandbox", ctx.ui.theme.fg("error", "🐳 Sandbox unavailable (blocked)"));
+				ctx.ui.notify(
+					"Docker sandbox re-enabled but no container is running; tool calls will error (refusing to run on the host) until a container is available.",
+					"warning",
+				);
+			}
 		} else {
 			ctx.ui.setStatus("docker-sandbox", ctx.ui.theme.fg("warning", "🐳 Sandbox disabled (host)"));
-			ctx.ui.notify("Docker sandbox disabled; tool calls will run on the host.", "warning");
+			ctx.ui.notify(
+				state?.container
+					? "Docker sandbox disabled; tool calls will run on the host. The container is left running."
+					: "Docker sandbox disabled; tool calls will intentionally run on the host until re-enabled.",
+				"warning",
+			);
 		}
 	}
 
@@ -255,6 +277,8 @@ export default function (pi: ExtensionAPI) {
 				const tool = createReadTool(localCwd, { operations: createContainerReadOps(state.container!, state.user) });
 				return tool.execute(id, params, signal, onUpdate);
 			}
+			const blockedRes = blockedResult();
+			if (blockedRes) return blockedRes;
 			return localRead.execute(id, params, signal, onUpdate);
 		},
 	});
@@ -266,6 +290,8 @@ export default function (pi: ExtensionAPI) {
 				const tool = createWriteTool(localCwd, { operations: createContainerWriteOps(state.container!, state.user) });
 				return tool.execute(id, params, signal, onUpdate);
 			}
+			const blockedRes = blockedResult();
+			if (blockedRes) return blockedRes;
 			return localWrite.execute(id, params, signal, onUpdate);
 		},
 	});
@@ -277,6 +303,8 @@ export default function (pi: ExtensionAPI) {
 				const tool = createEditTool(localCwd, { operations: createContainerEditOps(state.container!, state.user) });
 				return tool.execute(id, params, signal, onUpdate);
 			}
+			const blockedRes = blockedResult();
+			if (blockedRes) return blockedRes;
 			return localEdit.execute(id, params, signal, onUpdate);
 		},
 	});
@@ -289,14 +317,21 @@ export default function (pi: ExtensionAPI) {
 				const tool = createBashTool(localCwd, { operations: createContainerBashOps(state.container!, state.user) });
 				return tool.execute(id, params, signal, onUpdate);
 			}
+			const blockedRes = blockedResult();
+			if (blockedRes) return blockedRes;
 			return localBash.execute(id, params, signal, onUpdate);
 		},
 	});
 
 	// Route user ! / !! bash commands through the container.
 	pi.on("user_bash", () => {
-		if (!ready() || !state) return; // No container, use local execution.
-		return { operations: createContainerBashOps(state.container!, state.user) };
+		if (ready() && state) return { operations: createContainerBashOps(state.container!, state.user) };
+		if (blocked()) {
+			// Fail closed here too: a `!` command must not silently land on the
+			// host when the sandbox was expected to be up.
+			return { operations: { exec: () => Promise.reject(new Error(BLOCKED_MESSAGE)) } };
+		}
+		return; // Sandbox off: local execution.
 	});
 
 	// Annotate the cwd line in the system prompt to indicate sandbox execution.
@@ -306,7 +341,9 @@ export default function (pi: ExtensionAPI) {
 	pi.on("before_agent_start", (event) => {
 		const annotation = ready()
 			? "(executing inside a Docker sandbox container)"
-			: "(executing directly on the host; the Docker sandbox is currently disabled or unavailable)";
+			: blocked()
+				? "(the Docker sandbox container is not running; tool calls will ERROR rather than run on the host — use /sandbox:toggle to intentionally run on the host)"
+				: "(executing directly on the host; the Docker sandbox is currently disabled)";
 		const modified = event.systemPrompt.replace(
 			`Current working directory: ${localCwd}`,
 			`Current working directory: ${localCwd} ${annotation}`,
@@ -401,6 +438,7 @@ export default function (pi: ExtensionAPI) {
 				'`env` — bare "NAME" passes the real host value through, "NAME=value" sets a literal; ' +
 				'`build_contexts` — named Docker build contexts as "name:/absolute/host/path", each becoming a `docker build --build-context name=path` flag so a Dockerfile can `COPY --from=name . /dest` from that host directory at build time (requires Docker >= 23 / buildx >= 0.8). ' +
 				"Always read the current file via `sandbox_view` first and edit it in place — `sandbox_edit` overwrites the whole file, so omitting an existing key deletes it.",
+			"The sandbox always fails closed: if it's enabled but no container is running, tool calls error instead of running on the host — there is no config to change this; the only opt-out is `/sandbox:toggle`.",
 		],
 		parameters: Type.Object({}),
 		async execute(_id, _params, _signal, _onUpdate, ctx) {
