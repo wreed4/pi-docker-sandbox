@@ -4,3 +4,4 @@ docker-sandbox/node_modules/
 # User/agent-generated sandbox config (this project is symlinked into the pi dir)
 Dockerfile.sandbox
 sandbox.yaml
+secret-mask-empty

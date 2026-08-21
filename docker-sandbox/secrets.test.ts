@@ -1,0 +1,182 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, describe, test } from "node:test";
+import {
+	DEFAULT_SECRET_PATTERNS,
+	effectiveSecretPatterns,
+	matchesPattern,
+	scanSecretPaths,
+} from "./secrets.ts";
+
+describe("matchesPattern", () => {
+	// Task 1.3: every default pattern gets at least one matching and one
+	// non-matching example.
+	const cases: Array<{ pattern: string; match: [string[], boolean]; noMatch: [string[], boolean] }> = [
+		{ pattern: ".env", match: [[".env"], false], noMatch: [[".env.local"], false] },
+		{ pattern: ".env.*", match: [[".env.local"], false], noMatch: [[".env"], false] },
+		{ pattern: ".ssh/", match: [[".ssh"], true], noMatch: [[".ssh"], false] },
+		{ pattern: "id_rsa*", match: [["id_rsa"], false], noMatch: [["id_ecdsa"], false] },
+		{ pattern: "id_ed25519*", match: [["id_ed25519.pub"], false], noMatch: [["id_rsa"], false] },
+		{ pattern: "id_ecdsa*", match: [["id_ecdsa"], false], noMatch: [["id_rsa"], false] },
+		{ pattern: "*.pem", match: [["server.pem"], false], noMatch: [["server.crt"], false] },
+		{ pattern: "*.key", match: [["private.key"], false], noMatch: [["public.pub"], false] },
+		{ pattern: ".aws/", match: [[".aws"], true], noMatch: [[".aws"], false] },
+		{ pattern: ".gcp/", match: [[".gcp"], true], noMatch: [[".gcp"], false] },
+		{ pattern: ".npmrc", match: [[".npmrc"], false], noMatch: [[".yarnrc"], false] },
+		{ pattern: ".netrc", match: [[".netrc"], false], noMatch: [[".npmrc"], false] },
+		{ pattern: ".pypirc", match: [[".pypirc"], false], noMatch: [[".npmrc"], false] },
+		{
+			pattern: ".docker/config.json",
+			match: [[".docker", "config.json"], false],
+			noMatch: [[".docker", "daemon.json"], false],
+		},
+		{ pattern: "*.p12", match: [["cert.p12"], false], noMatch: [["cert.pfx"], false] },
+		{ pattern: "*.pfx", match: [["cert.pfx"], false], noMatch: [["cert.p12"], false] },
+		{ pattern: "credentials.json", match: [["credentials.json"], false], noMatch: [["credentials.yaml"], false] },
+		{ pattern: "secrets.yml", match: [["secrets.yml"], false], noMatch: [["secrets.yaml"], false] },
+		{ pattern: "secrets.yaml", match: [["secrets.yaml"], false], noMatch: [["secrets.yml"], false] },
+	];
+
+	for (const { pattern, match, noMatch } of cases) {
+		test(`"${pattern}" matches its example`, () => {
+			assert.equal(matchesPattern(match[0], match[1], pattern), true);
+		});
+		test(`"${pattern}" does not match its counter-example`, () => {
+			assert.equal(matchesPattern(noMatch[0], noMatch[1], pattern), false);
+		});
+	}
+
+	test("every DEFAULT_SECRET_PATTERNS entry is covered by a case above", () => {
+		const covered = new Set(cases.map((c) => c.pattern));
+		for (const p of DEFAULT_SECRET_PATTERNS) assert.ok(covered.has(p), `missing coverage for default pattern ${p}`);
+	});
+
+	// .env.* template exception: applies only to the built-in default pattern,
+	// not to an identical explicit secret_paths entry.
+	for (const safe of [".env.example", ".env.sample", ".env.template", ".env.dist"]) {
+		test(`".env.*" default does not match template file ${safe}`, () => {
+			assert.equal(matchesPattern([safe], false, ".env.*"), false);
+		});
+	}
+	test('".env.*" still matches a real, non-template env file', () => {
+		assert.equal(matchesPattern([".env.production"], false, ".env.*"), true);
+	});
+	test("recursive match: pattern with no slash matches at any depth", () => {
+		assert.equal(matchesPattern(["packages", "api", ".env"], false, ".env"), true);
+	});
+	test("dir-only pattern never matches a file", () => {
+		assert.equal(matchesPattern([".ssh"], false, ".ssh/"), false);
+	});
+});
+
+describe("effectiveSecretPatterns", () => {
+	test("adds secret_paths on top of the defaults", () => {
+		const result = effectiveSecretPatterns(["*.token"], []);
+		assert.ok(result.includes("*.token"));
+		assert.ok(result.includes(".env"));
+	});
+
+	test("allow_secret_paths removes a pattern, including a built-in default", () => {
+		const result = effectiveSecretPatterns([], [".env"]);
+		assert.ok(!result.includes(".env"));
+		assert.ok(result.includes(".env.*")); // only the allowed pattern is removed
+	});
+
+	test("deduplicates across the combined set", () => {
+		const result = effectiveSecretPatterns([".env"], []);
+		assert.equal(result.filter((p) => p === ".env").length, 1);
+	});
+});
+
+describe("scanSecretPaths", () => {
+	const root = mkdtempSync(join(tmpdir(), "secret-mask-scan-"));
+	after(() => rmSync(root, { recursive: true, force: true }));
+
+	// Root-level secret and template files.
+	writeFileSync(join(root, ".env"), "SECRET=1");
+	writeFileSync(join(root, ".env.example"), "SECRET=changeme");
+	// Nested secret (task 3.3: "nested match under an allowed subdirectory" —
+	// a match found below the scan root, not just at top level).
+	mkdirSync(join(root, "packages", "api"), { recursive: true });
+	writeFileSync(join(root, "packages", "api", ".env"), "SECRET=2");
+	// A masked directory.
+	mkdirSync(join(root, ".ssh"), { recursive: true });
+	writeFileSync(join(root, ".ssh", "id_rsa"), "not-a-real-key");
+	// A vendor dir that must never be descended into, even though it contains
+	// a filename that would otherwise match.
+	mkdirSync(join(root, "node_modules", "some-pkg"), { recursive: true });
+	writeFileSync(join(root, "node_modules", "some-pkg", ".env"), "SECRET=vendor");
+	// A two-segment pattern match alongside a sibling that must stay visible.
+	mkdirSync(join(root, ".docker"), { recursive: true });
+	writeFileSync(join(root, ".docker", "config.json"), "{}");
+	writeFileSync(join(root, ".docker", "daemon.json"), "{}");
+	// A symlink named like a secret, pointing outside the scan root.
+	symlinkSync("/etc/hostname", join(root, "id_ed25519"));
+
+	const patterns = effectiveSecretPatterns([], []);
+	const masks = scanSecretPaths(root, patterns);
+	const byPath = new Map(masks.map((m) => [m.container, m.kind]));
+
+	test("masks the root .env file", () => {
+		assert.equal(byPath.get(join(root, ".env")), "file");
+	});
+
+	test("does not mask the .env.example template", () => {
+		assert.ok(!byPath.has(join(root, ".env.example")));
+	});
+
+	test("masks a nested .env file at any depth", () => {
+		assert.equal(byPath.get(join(root, "packages", "api", ".env")), "file");
+	});
+
+	test("masks .ssh/ as a directory, once, without descending into it", () => {
+		assert.equal(byPath.get(join(root, ".ssh")), "dir");
+		assert.ok(!byPath.has(join(root, ".ssh", "id_rsa")), "must not separately mask contents of a masked directory");
+	});
+
+	test("never descends into node_modules, so its .env is not found", () => {
+		assert.ok(!byPath.has(join(root, "node_modules", "some-pkg", ".env")));
+	});
+
+	test("masks only the matched file inside .docker/, not its sibling", () => {
+		assert.equal(byPath.get(join(root, ".docker", "config.json")), "file");
+		assert.ok(!byPath.has(join(root, ".docker", "daemon.json")));
+	});
+
+	test("masks a symlink by its own name, as a file, without following it", () => {
+		assert.equal(byPath.get(join(root, "id_ed25519")), "file");
+	});
+
+	test("returns no masks when the pattern set is empty", () => {
+		assert.deepEqual(scanSecretPaths(root, []), []);
+	});
+});
+
+describe("scanSecretPaths performance (task 3.2 sanity check)", () => {
+	// A large, moderately nested vendor tree: if the scanner ever descended into
+	// a SCAN_SKIP_DIRS entry, this would cost thousands of extra readdir calls
+	// and comparisons. A generous wall-clock bound catches that regression
+	// class without being a precise (flaky) benchmark.
+	const root = mkdtempSync(join(tmpdir(), "secret-mask-perf-"));
+	after(() => rmSync(root, { recursive: true, force: true }));
+
+	for (let pkg = 0; pkg < 5; pkg++) {
+		const pkgDir = join(root, "node_modules", `pkg-${pkg}`);
+		mkdirSync(pkgDir, { recursive: true });
+		for (let i = 0; i < 2000; i++) {
+			writeFileSync(join(pkgDir, `file-${i}.js`), "");
+		}
+	}
+	writeFileSync(join(root, ".env"), "SECRET=1");
+
+	test("skips a large vendor tree quickly and still finds the real match", () => {
+		const start = Date.now();
+		const masks = scanSecretPaths(root, effectiveSecretPatterns([], []));
+		const elapsedMs = Date.now() - start;
+		assert.ok(elapsedMs < 2000, `expected the scan to skip node_modules quickly, took ${elapsedMs}ms`);
+		assert.equal(masks.length, 1);
+		assert.equal(masks[0].container, join(root, ".env"));
+	});
+});

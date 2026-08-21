@@ -12,7 +12,8 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
 import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { parse as parseYaml } from "yaml";
-import { BASE_IMAGE_TAG, type BuildContext, type Mount } from "./docker.ts";
+import { BASE_IMAGE_TAG, type BuildContext, type Mount, type SecretMask } from "./docker.ts";
+import { effectiveSecretPatterns } from "./secrets.ts";
 
 export const CONFIG_SUBDIR = "docker-sandbox";
 export const DOCKERFILE_NAME = "Dockerfile.sandbox";
@@ -31,14 +32,25 @@ export interface SandboxYaml {
 	env?: string[];
 	/** Named Docker build contexts, each "name:path" (path is an absolute host directory). */
 	build_contexts?: string[];
+	/** Additional secret-like path patterns to mask, on top of the built-in default set. */
+	secret_paths?: string[];
+	/** Patterns exempted from masking, including built-in defaults. */
+	allow_secret_paths?: string[];
 }
 
-export interface ResolvedConfig {
+export interface MergedConfig {
 	mounts: Mount[];
 	/** Fully resolved "NAME=value" strings ready for `docker run -e`. */
 	env: string[];
 	/** Named build contexts ready for `docker build --build-context`. */
 	buildContexts: BuildContext[];
+	/** Effective secret-path glob patterns: defaults + secret_paths, minus allow_secret_paths. */
+	secretPatterns: string[];
+}
+
+export interface ResolvedConfig extends MergedConfig {
+	/** Secret-path masks resolved against the live project tree at scan time. */
+	masks: SecretMask[];
 }
 
 /** The default base Dockerfile, shipped once and never overwritten. */
@@ -239,9 +251,12 @@ export const DEFAULT_ENV_PASSTHROUGH = ["HOME"];
 /**
  * Deep-merge global and project sandbox config with project precedence.
  * Mounts merge by container target; env merges by variable name; build
- * contexts merge by name.
+ * contexts merge by name. `secret_paths`/`allow_secret_paths` merge
+ * additively (deduplicated union across scopes) instead — see the
+ * `docker-sandbox-config` capability's "Secret path list merge is additive,
+ * not keyed" requirement.
  */
-export function mergeConfig(global: SandboxYaml, project: SandboxYaml): ResolvedConfig {
+export function mergeConfig(global: SandboxYaml, project: SandboxYaml): MergedConfig {
 	// Mounts keyed by container target for conflict resolution.
 	const mountsByTarget = new Map<string, Mount>();
 	for (const spec of global.mounts ?? []) {
@@ -273,11 +288,38 @@ export function mergeConfig(global: SandboxYaml, project: SandboxYaml): Resolved
 	for (const c of resolveBuildContexts(global, "global")) buildContextsByName.set(c.name, c);
 	for (const c of resolveBuildContexts(project, "project")) buildContextsByName.set(c.name, c); // project overrides
 
+	// Secret path patterns: deduplicated union across scopes (not keyed
+	// override) — a global pattern and a project pattern both apply. The only
+	// way to remove a pattern's effect (including a built-in default) is to
+	// list it in allow_secret_paths, itself unioned the same way.
+	const secretPathsUnion = [...new Set([...(global.secret_paths ?? []), ...(project.secret_paths ?? [])])];
+	const allowSecretPathsUnion = [
+		...new Set([...(global.allow_secret_paths ?? []), ...(project.allow_secret_paths ?? [])]),
+	];
+	const secretPatterns = effectiveSecretPatterns(secretPathsUnion, allowSecretPathsUnion);
+
 	return {
 		mounts: [...mountsByTarget.values()],
 		env: [...envByName.values()],
 		buildContexts: [...buildContextsByName.values()],
+		secretPatterns,
 	};
+}
+
+export const SECRET_MASK_EMPTY_FILE_NAME = "secret-mask-empty";
+
+/**
+ * Ensure the shared, empty, read-only placeholder file used to mask
+ * secret-like files exists under the global config dir, and return its path.
+ * One file is reused for every file-kind mask across every project; it is
+ * never written to after creation, so it is always empty by construction.
+ */
+export function ensureSecretMaskEmptyFile(): string {
+	const { dir } = globalPaths();
+	if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+	const path = join(dir, SECRET_MASK_EMPTY_FILE_NAME);
+	if (!existsSync(path)) writeFileSync(path, "", "utf-8");
+	return path;
 }
 
 /**

@@ -23,6 +23,7 @@ import {
 import { Type } from "typebox";
 import {
 	ensureDefaultDockerfile,
+	ensureSecretMaskEmptyFile,
 	globalPaths,
 	mergeConfig,
 	parseSandboxYaml,
@@ -44,6 +45,7 @@ import {
 	removeContainer,
 	runContainer,
 } from "./docker.ts";
+import { scanSecretPaths } from "./secrets.ts";
 import {
 	createContainerBashOps,
 	createContainerEditOps,
@@ -116,7 +118,15 @@ export default function (pi: ExtensionAPI) {
 		const mounts: Mount[] = merged.mounts.filter((m) => m.container !== ctx.cwd);
 		mounts.push({ host: ctx.cwd, container: ctx.cwd, mode: "rw" });
 
-		return { config: { mounts, env: merged.env, buildContexts: merged.buildContexts }, projectTrusted: trusted };
+		// Scan the live project tree for secret-like paths matching the effective
+		// pattern set and compute the masks to layer on top of `mounts` at launch
+		// time. See the docker-sandbox-secret-masking capability.
+		const masks = scanSecretPaths(ctx.cwd, merged.secretPatterns);
+
+		return {
+			config: { mounts, env: merged.env, buildContexts: merged.buildContexts, secretPatterns: merged.secretPatterns, masks },
+			projectTrusted: trusted,
+		};
 	}
 
 	// ---- Image selection + build ------------------------------------------
@@ -177,9 +187,10 @@ export default function (pi: ExtensionAPI) {
 		const image = await selectAndBuildImage(ctx, projectTrusted, config.buildContexts);
 		const name = containerName(ctx.cwd, ctx.sessionManager.getSessionId?.() ?? String(process.pid));
 		const user = resolveHostUser();
+		const emptyMaskFile = ensureSecretMaskEmptyFile();
 		// Remove any stale container with the same name before launching.
 		await removeContainer(name);
-		await runContainer(name, image, config.mounts, config.env, ctx.cwd, user);
+		await runContainer(name, image, config.mounts, config.env, ctx.cwd, user, config.masks, emptyMaskFile);
 		state = { container: name, image, config, projectTrusted, user };
 		ctx.ui.setStatus("docker-sandbox", ctx.ui.theme.fg("accent", `🐳 Sandbox: ${image}`));
 		ctx.ui.notify(`Docker sandbox ready (${image})`, "info");
@@ -424,7 +435,7 @@ export default function (pi: ExtensionAPI) {
 		name: "sandbox_view",
 		label: "view sandbox",
 		description:
-			"Show everything about the current Docker sandbox in one call: runtime state (container, image, user, trust, toggle enabled/disabled, mounts, build contexts, env) plus the current global and project Dockerfile and config contents. Non-mutating; no approval required.",
+			"Show everything about the current Docker sandbox in one call: runtime state (container, image, user, trust, toggle enabled/disabled, mounts, masked secret paths, build contexts, env) plus the current global and project Dockerfile and config contents. Non-mutating; no approval required.",
 		promptSnippet: "Inspect and evolve the Docker sandbox (view state/config, edit Dockerfiles and config, reload)",
 		promptGuidelines: [
 			"All bash/read/write/edit run inside a Docker sandbox container; only mounted host paths are visible.",
@@ -433,11 +444,14 @@ export default function (pi: ExtensionAPI) {
 			"Use `sandbox_reload` to force-rebuild the base image (and the project image when a project Dockerfile exists) and relaunch.",
 			"A project Dockerfile must `FROM pi-sandbox-base`.",
 			"`sandbox_edit` and `sandbox_reload` require interactive user approval and are declined in headless (print/JSON) sessions; `sandbox_view` is always available.",
-			'The yaml config (`sandbox_edit` with `file: yaml`) supports three top-level list keys, each optional: ' +
+			'The yaml config (`sandbox_edit` with `file: yaml`) supports five top-level list keys, each optional: ' +
 				'`mounts` — bind mounts as "host:container[:ro|rw]" (mode defaults to rw); ' +
 				'`env` — bare "NAME" passes the real host value through, "NAME=value" sets a literal; ' +
-				'`build_contexts` — named Docker build contexts as "name:/absolute/host/path", each becoming a `docker build --build-context name=path` flag so a Dockerfile can `COPY --from=name . /dest` from that host directory at build time (requires Docker >= 23 / buildx >= 0.8). ' +
+				'`build_contexts` — named Docker build contexts as "name:/absolute/host/path", each becoming a `docker build --build-context name=path` flag so a Dockerfile can `COPY --from=name . /dest` from that host directory at build time (requires Docker >= 23 / buildx >= 0.8); ' +
+				'`secret_paths` — additional gitignore-lite patterns (e.g. "*.token") to mask inside the sandbox on top of the built-in default set (`.env`/`.env.*`, `.ssh/`, key/credential files — see `sandbox_view`\'s "Masked paths" section for what is currently masked); ' +
+				'`allow_secret_paths` — patterns exempted from masking, including built-in defaults, for a project that intentionally wants the agent to see a real secret file. ' +
 				"Always read the current file via `sandbox_view` first and edit it in place — `sandbox_edit` overwrites the whole file, so omitting an existing key deletes it.",
+			"Secret-path masking is default-on and enforced at the mount layer (empty tmpfs for directories, a shared empty read-only file for files), so it covers bash and every other tool uniformly; masks are computed once per container launch/relaunch, so a secret file created mid-session is not masked until the next relaunch.",
 			"The sandbox always fails closed: if it's enabled but no container is running, tool calls error instead of running on the host — there is no config to change this; the only opt-out is `/sandbox:toggle`.",
 		],
 		parameters: Type.Object({}),
@@ -464,6 +478,10 @@ export default function (pi: ExtensionAPI) {
 					`Toggle: ${enabled ? "enabled" : "disabled"}`,
 					`Mounts:`,
 					...state.config.mounts.map((m) => `  ${m.host} -> ${m.container} (${m.mode})`),
+					`Masked paths (secret-like, never readable in the container):`,
+					...(state.config.masks.length > 0
+						? state.config.masks.map((m) => `  ${m.container} (${m.kind})`)
+						: ["  (none)"]),
 					`Build contexts:`,
 					...(state.config.buildContexts.length > 0
 						? state.config.buildContexts.map((c) => `  ${c.name} -> ${c.path}`)
@@ -499,7 +517,7 @@ export default function (pi: ExtensionAPI) {
 		name: "sandbox_edit",
 		label: "edit sandbox config",
 		description:
-			"Overwrite a Docker sandbox config. `scope` is global or project; `file` is dockerfile or yaml. `content` is the FULL new file contents (this replaces the whole file — read it first via `sandbox_view` and edit in place, don't drop existing keys). Editing a Dockerfile rebuilds the affected image and relaunches; editing the yaml config relaunches only. A project Dockerfile must `FROM pi-sandbox-base`. Shows a diff of what changed. Requires user approval. Multiple calls in the same turn are confirmed one at a time, never concurrently.",
+			"Overwrite a Docker sandbox config. `scope` is global or project; `file` is dockerfile or yaml. `content` is the FULL new file contents (this replaces the whole file — read it first via `sandbox_view` and edit in place, don't drop existing keys). Editing a Dockerfile rebuilds the affected image and relaunches; editing the yaml config relaunches only (recomputing secret-path masks against the current project tree). A project Dockerfile must `FROM pi-sandbox-base`. Shows a diff of what changed. Requires user approval. Multiple calls in the same turn are confirmed one at a time, never concurrently.",
 		// Forces the whole tool-call batch to run sequentially whenever this tool
 		// appears in it, so concurrent `ctx.ui.confirm()` calls from this tool (or
 		// `sandbox_reload`) never race for the TUI's single dialog slot — see the
@@ -511,7 +529,7 @@ export default function (pi: ExtensionAPI) {
 			}),
 			file: Type.Union([Type.Literal("dockerfile"), Type.Literal("yaml")], {
 				description:
-					'Which part to edit: the Dockerfile (image), or the yaml config. The yaml config supports three optional top-level list keys: `mounts` (bind mounts, each "host:container[:ro|rw]", mode defaults to rw), `env` (bare "NAME" passes the host value through, "NAME=value" sets a literal), and `build_contexts` (named Docker build contexts, each "name:/absolute/host/path"; passed to `docker build` as `--build-context name=path` so a Dockerfile can `COPY --from=name . /dest` from that host directory at build time — requires Docker >= 23 / buildx >= 0.8).',
+					'Which part to edit: the Dockerfile (image), or the yaml config. The yaml config supports five optional top-level list keys: `mounts` (bind mounts, each "host:container[:ro|rw]", mode defaults to rw), `env` (bare "NAME" passes the host value through, "NAME=value" sets a literal), `build_contexts` (named Docker build contexts, each "name:/absolute/host/path"; passed to `docker build` as `--build-context name=path` so a Dockerfile can `COPY --from=name . /dest` from that host directory at build time — requires Docker >= 23 / buildx >= 0.8), `secret_paths` (additional gitignore-lite patterns to mask on top of the built-in default secret-path set, e.g. "*.token"), and `allow_secret_paths` (patterns exempted from masking, including built-in defaults).',
 			}),
 			content: Type.String({ description: "The full new file contents." }),
 		}),

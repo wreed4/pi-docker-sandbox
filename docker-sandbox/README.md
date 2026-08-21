@@ -44,6 +44,9 @@ pi -e ./docker-sandbox
   call via `docker exec`, and removed on `session_shutdown`.
 - **Same-path project mount:** your project cwd is bind-mounted at the same absolute
   path inside the container, so file paths need no translation.
+- **Secret-path masking, on by default:** known secret-like paths (`.env`, SSH/cloud
+  keys, credential files) are shadowed inside the container even though they live in
+  the mounted project tree — see [Secret path masking](#secret-path-masking-default-on).
 
 ## Config file locations
 
@@ -89,6 +92,13 @@ mounts:
   - "/home/me/.ssh:/root/.ssh:ro"
   - "/data:/data:rw"
 
+# Secret-path masking (see "Secret path masking" below): additional patterns to
+# mask on top of the built-in defaults, and patterns to exempt from masking.
+secret_paths:
+  - "*.token"
+allow_secret_paths:
+  - ".env" # this project wants the agent to see its real root .env
+
 # Named Docker build contexts: "name:/absolute/host/path". Available to
 # `docker build` as `--build-context name=path`, letting a Dockerfile do
 # `COPY --from=name . /opt/name` to pull in source from a host directory
@@ -117,11 +127,46 @@ RUN pip install /opt/hermes
 
 Global and project `sandbox.yaml` are **deep-merged with project precedence**: mounts
 merge by container target, env merges by variable name, and `build_contexts` merges by
-name; on conflict the project value wins. `HOME` is passed through from the host by
-default (env var only) so `~` resolves; you can override it with an explicit `env`
-entry. The **global** Dockerfile build only ever sees the global scope's
-`build_contexts` (no project config exists yet at that point); the **project**
+name; on conflict the project value wins. `secret_paths` and `allow_secret_paths` are
+the exception: they merge as a **deduplicated union** across scopes instead — a global
+pattern and a project pattern both apply, and the only way to remove a pattern's effect
+(including a built-in default) is to list it in `allow_secret_paths`. `HOME` is passed
+through from the host by default (env var only) so `~` resolves; you can override it
+with an explicit `env` entry. The **global** Dockerfile build only ever sees the global
+scope's `build_contexts` (no project config exists yet at that point); the **project**
 Dockerfile build receives the merged global+project set.
+
+### Secret path masking (default-on)
+
+Even though the whole project tree is bind-mounted, known secret-like paths are
+**masked** inside the container by default — no configuration required:
+
+```
+.env, .env.* (except .env.example/.sample/.template/.dist), .ssh/, id_rsa*,
+id_ed25519*, id_ecdsa*, *.pem, *.key, .aws/, .gcp/, .npmrc, .netrc, .pypirc,
+.docker/config.json, *.p12, *.pfx, credentials.json, secrets.yml, secrets.yaml
+```
+
+On every container launch/relaunch, the project tree is scanned recursively for paths
+matching this set (skipping `.git`, `node_modules`, `.venv`, `vendor`, `dist`, `build`,
+`target`, `.next`), and each match is shadowed by an additional mount layered on top of
+the project mount: an empty, read-only `tmpfs` for a matched directory, or a shared,
+empty, read-only host file for a matched file. **The real host file or directory is
+never read, moved, renamed, or modified** — masking happens entirely in the container's
+mount namespace, so `cat .env` inside `bash` (or any other tool routed through the
+container) reads empty content, never the real secret.
+
+- Extend the default set with `secret_paths`, or exempt specific patterns (including
+  built-in defaults) with `allow_secret_paths` — see the `sandbox.yaml` example above.
+- The default list is a curated starting point, **not exhaustive secret detection**.
+  It matches known filenames/paths, not file contents.
+- Masks are computed **once per launch/relaunch**, from the project tree as it exists
+  at that moment. A secret file created mid-session is not masked until the next
+  relaunch (e.g. via `sandbox_edit` or `sandbox_reload`).
+- `sandbox_view` lists every currently masked path and whether it's a file or
+  directory mask, so this is never a silent behavior.
+- Writing to a masked path fails with a permission error rather than appearing to
+  succeed while being silently discarded.
 
 ## User & permissions
 
@@ -183,7 +228,7 @@ fall through to the host") instead of silently running unsandboxed.
 The extension exposes tools that run on the **host** (never in the container) so the
 agent can inspect and evolve the sandbox:
 
-- `sandbox_view` — show everything in one call: runtime state (container, image, user, trust, toggle enabled/disabled, mounts, build contexts, env) plus the full contents of the global and project `Dockerfile.sandbox` and `sandbox.yaml` (no approval).
+- `sandbox_view` — show everything in one call: runtime state (container, image, user, trust, toggle enabled/disabled, mounts, masked secret paths, build contexts, env) plus the full contents of the global and project `Dockerfile.sandbox` and `sandbox.yaml` (no approval).
 - `sandbox_edit` — overwrite a config file (**requires approval**). Takes `scope` (`global`|`project`) and `file` (`dockerfile`|`yaml`):
   - editing a `Dockerfile.sandbox` rebuilds the image **and** relaunches the container;
   - editing a `sandbox.yaml` relaunches the container only.
@@ -209,6 +254,9 @@ no-op with no such integration installed.
 ## Security notes
 
 - Only explicitly mounted host paths are visible inside the container.
+- Known secret-like paths inside the mounted project tree are masked by default — see
+  [Secret path masking](#secret-path-masking-default-on). This is a curated,
+  filename-based default and not a guarantee of catching every secret in a project.
 - Env passthrough forwards the real host value by name; there is **no secret
   spoofing or TLS MITM**.
 - pi itself continues to run on the host and authenticates to model providers there.

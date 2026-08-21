@@ -25,6 +25,18 @@ export interface BuildContext {
 	path: string;
 }
 
+/**
+ * A secret-path mask: an additional mount layered after the base project
+ * mount so it shadows that exact container path. `kind: "dir"` masks with an
+ * empty read-only tmpfs; `kind: "file"` masks with a shared empty read-only
+ * host file. See the `docker-sandbox-secret-masking` capability.
+ */
+export interface SecretMask {
+	/** Absolute container path to shadow (same as host path, per the same-path project mount). */
+	container: string;
+	kind: "file" | "dir";
+}
+
 export interface ExecOptions {
 	onData?: (chunk: Buffer) => void;
 	signal?: AbortSignal;
@@ -121,14 +133,27 @@ export async function imageExists(tag: string): Promise<boolean> {
 	}
 }
 
-/** Launch a detached long-lived container. Returns the container name. */
+/**
+ * Launch a detached long-lived container. Returns the container name.
+ *
+ * `masks` is appended after `mounts` so each mask's target shadows the
+ * corresponding sub-path of the base project mount. Docker (the moby daemon)
+ * sorts all mounts by destination depth before applying them regardless of
+ * flag order, so a mask targeting a sub-path of `mounts` always wins — but
+ * it's still appended last here for readability. `emptyMaskFile` is the
+ * shared, extension-managed empty host file bind-mounted read-only for every
+ * `kind: "file"` mask; unused (and may be an empty string) when `masks` has
+ * no file-kind entries.
+ */
 export async function runContainer(
 	name: string,
 	image: string,
 	mounts: Mount[],
 	env: string[],
 	workdir: string,
-	user?: string,
+	user: string | undefined,
+	masks: SecretMask[],
+	emptyMaskFile: string,
 ): Promise<void> {
 	const args = ["run", "-d", "--name", name, "-w", workdir];
 	if (user) args.push("--user", user);
@@ -138,6 +163,13 @@ export async function runContainer(
 	for (const e of env) {
 		// e is "NAME=value"
 		args.push("-e", e);
+	}
+	for (const mask of masks) {
+		if (mask.kind === "dir") {
+			args.push("--mount", `type=tmpfs,destination=${mask.container},readonly`);
+		} else {
+			args.push("-v", `${emptyMaskFile}:${mask.container}:ro`);
+		}
 	}
 	// Keep the container alive; a tail on nothing blocks forever without a shell dependency.
 	args.push(image, "tail", "-f", "/dev/null");
