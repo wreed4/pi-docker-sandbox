@@ -165,9 +165,10 @@ Even though the whole project tree is bind-mounted, known secret-like paths are
 **masked** inside the container by default — no configuration required:
 
 ```
-.env, .env.* (except .env.example/.sample/.template/.dist), .ssh/, id_rsa*,
-id_ed25519*, id_ecdsa*, *.pem, *.key, .aws/, .gcp/, .npmrc, .netrc, .pypirc,
-.docker/config.json, *.p12, *.pfx, credentials.json, secrets.yml, secrets.yaml
+.env, .env.* (except .env.example/.sample/.template/.dist), .ssh/, .secrets/,
+id_rsa*, id_ed25519*, id_ecdsa*, *.pem, *.key, .aws/, .gcp/, .npmrc, .netrc,
+.pypirc, .docker/config.json, *.p12, *.pfx, credentials.json, secrets.yml,
+secrets.yaml
 ```
 
 On every container launch/relaunch, the project tree is scanned recursively for paths

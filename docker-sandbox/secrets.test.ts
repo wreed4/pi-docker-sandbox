@@ -17,6 +17,7 @@ describe("matchesPattern", () => {
 		{ pattern: ".env", match: [[".env"], false], noMatch: [[".env.local"], false] },
 		{ pattern: ".env.*", match: [[".env.local"], false], noMatch: [[".env"], false] },
 		{ pattern: ".ssh/", match: [[".ssh"], true], noMatch: [[".ssh"], false] },
+		{ pattern: ".secrets/", match: [[".secrets"], true], noMatch: [[".secrets"], false] },
 		{ pattern: "id_rsa*", match: [["id_rsa"], false], noMatch: [["id_ecdsa"], false] },
 		{ pattern: "id_ed25519*", match: [["id_ed25519.pub"], false], noMatch: [["id_rsa"], false] },
 		{ pattern: "id_ecdsa*", match: [["id_ecdsa"], false], noMatch: [["id_rsa"], false] },
@@ -104,6 +105,9 @@ describe("scanSecretPaths", () => {
 	// A masked directory.
 	mkdirSync(join(root, ".ssh"), { recursive: true });
 	writeFileSync(join(root, ".ssh", "id_rsa"), "not-a-real-key");
+	// A second masked directory, matched by a different default pattern.
+	mkdirSync(join(root, ".secrets"), { recursive: true });
+	writeFileSync(join(root, ".secrets", "token"), "not-a-real-token");
 	// A vendor dir that must never be descended into, even though it contains
 	// a filename that would otherwise match.
 	mkdirSync(join(root, "node_modules", "some-pkg"), { recursive: true });
@@ -134,6 +138,14 @@ describe("scanSecretPaths", () => {
 	test("masks .ssh/ as a directory, once, without descending into it", () => {
 		assert.equal(byPath.get(join(root, ".ssh")), "dir");
 		assert.ok(!byPath.has(join(root, ".ssh", "id_rsa")), "must not separately mask contents of a masked directory");
+	});
+
+	test("masks .secrets/ as a directory, once, without descending into it", () => {
+		assert.equal(byPath.get(join(root, ".secrets")), "dir");
+		assert.ok(
+			!byPath.has(join(root, ".secrets", "token")),
+			"must not separately mask contents of a masked directory",
+		);
 	});
 
 	test("never descends into node_modules, so its .env is not found", () => {

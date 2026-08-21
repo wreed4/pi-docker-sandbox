@@ -42,6 +42,7 @@ export const DEFAULT_SECRET_PATTERNS: readonly string[] = [
 	".env",
 	".env.*",
 	".ssh/",
+	".secrets/",
 	"id_rsa*",
 	"id_ed25519*",
 	"id_ecdsa*",
