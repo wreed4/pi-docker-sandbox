@@ -17,7 +17,7 @@
 
 ## 4. Verification
 
-- [~] 4.1 Type-check `config.ts` and `index.ts` and confirm no new type errors versus `HEAD` — **not run**: this dev sandbox has no `@earendil-works/pi-coding-agent` package installed (not a declared dependency; provided by the pi runtime), so `tsc`/`node --experimental-strip-types` can't resolve `index.ts`/`config.ts`'s SDK import here. Reviewed by hand instead; recommend running a real type-check in an environment with the SDK installed before merging.
+- [ ] 4.1 Type-check `config.ts` and `index.ts` and confirm no new type errors versus `HEAD` — **not run**: this dev sandbox has no `@earendil-works/pi-coding-agent` package installed (not a declared dependency; provided by the pi runtime), so `tsc`/`node --experimental-strip-types` can't resolve `index.ts`/`config.ts`'s SDK import here. Reviewed by hand instead; recommend running a real type-check in an environment with the SDK installed before merging.
 - [x] 4.2 Run existing tests (`docker-sandbox/secrets.test.ts` and any others) and confirm they still pass — 58/58 pass, unchanged
 - [x] 4.2b Verified the refactored worktree-detection logic in isolation with a real `git worktree add`: confirms `mainWorktreeGitDir` returns the main worktree's `.git` path from inside the linked worktree, `null` from the main worktree itself, and `null` outside any git repo
 - [x] 4.3 Manually create a real linked worktree of this repo (`git worktree add ../wt-test -b wt-test`), launch a sandbox session with `cwd` set to `../wt-test`, and confirm `sandbox_view`'s mount listing includes a mount for the main worktree's `.git` (or reported common dir) at its host path — verified manually by the user in a real Docker host environment.
