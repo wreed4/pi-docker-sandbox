@@ -44,6 +44,10 @@ pi -e ./docker-sandbox
   call via `docker exec`, and removed on `session_shutdown`.
 - **Same-path project mount:** your project cwd is bind-mounted at the same absolute
   path inside the container, so file paths need no translation.
+- **Linked-worktree git mount:** if cwd is a linked `git worktree`, the main
+  worktree's shared `.git` common directory is also bind-mounted (read-write) at
+  its same host path, so `git commit`/`git add`/branch operations work — see
+  [Linked git worktrees](#linked-git-worktrees).
 - **Secret-path masking, on by default:** known secret-like paths (`.env`, SSH/cloud
   keys, credential files) are shadowed inside the container even though they live in
   the mounted project tree — see [Secret path masking](#secret-path-masking-default-on).
@@ -76,6 +80,25 @@ file doesn't exist yet:
   from, so inheritance is never silent.
 - Outside a git repository, in the main worktree itself, or if `git` isn't
   installed, this has no effect — behavior is unchanged.
+
+Separately from config inheritance, the container **runtime** also needs git itself
+to work from a linked worktree. A linked worktree's `.git` is a file pointing at
+`<main-worktree>/.git/worktrees/<name>`, and that path — plus the shared object
+store, refs, and config it depends on — lives entirely under the main worktree's
+`.git`. Without it mounted, `git commit`/`git add`/branch creation fail inside the
+container even though `git status` may still work. To fix this, whenever cwd is a
+linked worktree the extension automatically bind-mounts **only** the main
+worktree's shared git common directory (`git rev-parse --git-common-dir`) —
+never the main worktree's working-tree files — read-write at the same absolute
+host path. This mount:
+
+- Is automatic and not configurable; it overrides any conflicting `sandbox.yaml`
+  mount at the same target, the same way the same-path project mount does.
+- Is read-write, because committing from the linked worktree writes new objects
+  and updates refs in the shared common directory.
+- Shows up like any other mount in `sandbox_view`'s mount listing.
+- Has no effect outside a linked worktree (main worktree, plain checkout,
+  non-repo directory, or `git` unavailable) — identical to today's behavior.
 
 ### Default base Dockerfile
 

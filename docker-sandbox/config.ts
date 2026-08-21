@@ -93,21 +93,29 @@ export function projectPaths(cwd: string): ScopePaths {
 	return { dir, dockerfile: join(dir, DOCKERFILE_NAME), yaml: join(dir, YAML_NAME) };
 }
 
-/** Process-lifetime memo of `mainWorktreeRoot` results, keyed by `cwd`. */
-const mainWorktreeRootCache = new Map<string, string | null>();
+interface MainWorktreeInfo {
+	/** Main worktree's root directory (`dirname(gitDir)`). */
+	root: string;
+	/** The shared git common directory, per `git rev-parse --git-common-dir`. */
+	gitDir: string;
+}
+
+/** Process-lifetime memo of `mainWorktreeInfo` results, keyed by `cwd`. */
+const mainWorktreeInfoCache = new Map<string, MainWorktreeInfo | null>();
 
 /**
  * If `cwd` is inside a *linked* git worktree (not the main worktree), return
- * the main worktree's root directory. Returns `null` when `cwd` is the main
- * worktree, when `cwd` is not inside any git repository, when `git` is not
- * installed, or on any other git error — all fail safe to "no fallback",
- * so the extension works identically to today outside a git repo.
+ * the main worktree's root directory and shared git common directory.
+ * Returns `null` when `cwd` is the main worktree, when `cwd` is not inside
+ * any git repository, when `git` is not installed, or on any other git
+ * error — all fail safe to "no fallback", so the extension works
+ * identically to today outside a git repo.
  */
-export function mainWorktreeRoot(cwd: string): string | null {
-	const cached = mainWorktreeRootCache.get(cwd);
+function mainWorktreeInfo(cwd: string): MainWorktreeInfo | null {
+	const cached = mainWorktreeInfoCache.get(cwd);
 	if (cached !== undefined) return cached;
 
-	let result: string | null = null;
+	let result: MainWorktreeInfo | null = null;
 	try {
 		const run = (args: string[]) =>
 			execFileSync("git", args, { cwd, encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }).trim();
@@ -115,7 +123,7 @@ export function mainWorktreeRoot(cwd: string): string | null {
 		const commonDir = resolvePath(cwd, run(["rev-parse", "--git-common-dir"]));
 		if (gitDir !== commonDir) {
 			// Linked worktree: the common dir is `<main-worktree>/.git`.
-			result = dirname(commonDir);
+			result = { root: dirname(commonDir), gitDir: commonDir };
 		}
 	} catch {
 		// Not a git repo, git not installed, or any other git error: fail safe
@@ -123,8 +131,29 @@ export function mainWorktreeRoot(cwd: string): string | null {
 		result = null;
 	}
 
-	mainWorktreeRootCache.set(cwd, result);
+	mainWorktreeInfoCache.set(cwd, result);
 	return result;
+}
+
+/**
+ * If `cwd` is inside a *linked* git worktree (not the main worktree), return
+ * the main worktree's root directory. See `mainWorktreeInfo` for the
+ * fail-safe semantics.
+ */
+export function mainWorktreeRoot(cwd: string): string | null {
+	return mainWorktreeInfo(cwd)?.root ?? null;
+}
+
+/**
+ * If `cwd` is inside a *linked* git worktree (not the main worktree), return
+ * the main worktree's shared git common directory (`git rev-parse
+ * --git-common-dir`, resolved to an absolute path) — the directory a linked
+ * worktree's `.git` file and `commondir` ultimately point at. Used to mount
+ * that directory into the sandbox so git write operations work from a
+ * linked worktree. See `mainWorktreeInfo` for the fail-safe semantics.
+ */
+export function mainWorktreeGitDir(cwd: string): string | null {
+	return mainWorktreeInfo(cwd)?.gitDir ?? null;
 }
 
 /**

@@ -25,6 +25,7 @@ import {
 	ensureDefaultDockerfile,
 	ensureSecretMaskEmptyFile,
 	globalPaths,
+	mainWorktreeGitDir,
 	mergeConfig,
 	parseSandboxYaml,
 	projectPaths,
@@ -113,10 +114,19 @@ export default function (pi: ExtensionAPI) {
 		const projectYaml = trusted ? parseSandboxYaml(resolveProjectFile(ctx.cwd, "yaml").path) : {};
 		const merged = mergeConfig(globalYaml, projectYaml);
 
-		// Always same-path bind-mount the project cwd (read-write). This overrides
-		// any conflicting user mount at the same target so the project stays editable.
-		const mounts: Mount[] = merged.mounts.filter((m) => m.container !== ctx.cwd);
+		// When cwd is a linked git worktree, the main worktree's shared git
+		// common directory must also be mounted (read-write) at the same host
+		// path, or git write operations (add/commit/branch) fail inside the
+		// container because that path doesn't exist there at all. Only the git
+		// common dir is mounted — never the main worktree's working tree.
+		const worktreeGitDir = mainWorktreeGitDir(ctx.cwd);
+
+		// Always same-path bind-mount the project cwd (read-write), and the
+		// linked-worktree git common dir when applicable. These override any
+		// conflicting user mount at the same target so both stay functional.
+		const mounts: Mount[] = merged.mounts.filter((m) => m.container !== ctx.cwd && m.container !== worktreeGitDir);
 		mounts.push({ host: ctx.cwd, container: ctx.cwd, mode: "rw" });
+		if (worktreeGitDir) mounts.push({ host: worktreeGitDir, container: worktreeGitDir, mode: "rw" });
 
 		// Scan the live project tree for secret-like paths matching the effective
 		// pattern set and compute the masks to layer on top of `mounts` at launch
