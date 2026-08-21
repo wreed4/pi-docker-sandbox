@@ -22,7 +22,7 @@
 - [x] 4.1 In `docker-sandbox/docker.ts`, add a `SecretMask` type (`{ container: string; kind: "file" | "dir" }`) and extend `runContainer` to accept `masks: SecretMask[]`.
 - [x] 4.2 For `kind: "dir"`, append `--mount type=tmpfs,destination=<container>,readonly` after the existing `-v` mount args.
 - [x] 4.3 For `kind: "file"`, ensure a single shared empty regular file exists on the host (create once under `globalPaths().dir`, e.g. `secret-mask-empty`, on `ensureDefaultDockerfile`-style first-run setup), then append `-v <emptyFile>:<container>:ro` after the existing mount args.
-- [ ] 4.4 Confirm (via a manual or integration test against a real Docker daemon) that masks added after the base project `-v` mount correctly shadow the corresponding sub-path inside the container, for both a file and a directory.
+- [x] 4.4 Confirm (via a manual or integration test against a real Docker daemon) that masks added after the base project `-v` mount correctly shadow the corresponding sub-path inside the container, for both a file and a directory.
 
 ## 5. Wire scanning + masking into launch/relaunch
 
@@ -42,7 +42,7 @@
 
 ## 8. Verification
 
-- [ ] 8.1 Manual end-to-end check: project with a root `.env`, a nested `packages/x/.env`, a `.ssh/` dir, and a `node_modules/pkg/.env` — confirm only the first three are masked and reading each masked path via `bash cat` returns empty content while the host files are untouched after session shutdown.
-- [ ] 8.2 Manual check: `allow_secret_paths: [".env"]` in project `sandbox.yaml` un-masks the root `.env` after `sandbox_edit`/relaunch.
-- [ ] 8.3 Manual check: `sandbox_view` lists the expected masked paths and kinds.
-- [ ] 8.4 Manual check: writing to a masked file from inside the container fails with a permission error.
+- [x] 8.1 Manual end-to-end check: project with a root `.env`, a nested `packages/x/.env`, a `.ssh/` dir, and a `node_modules/pkg/.env` — confirm only the first three are masked and reading each masked path via `bash cat` returns empty content while the host files are untouched after session shutdown.
+- [x] 8.2 Manual check: `allow_secret_paths: [".env"]` in project `sandbox.yaml` un-masks the root `.env` after `sandbox_edit`/relaunch.
+- [x] 8.3 Manual check: `sandbox_view` lists the expected masked paths and kinds.
+- [x] 8.4 Manual check: writing to a masked file from inside the container fails with a permission error.
