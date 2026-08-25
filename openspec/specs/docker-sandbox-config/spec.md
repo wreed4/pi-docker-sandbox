@@ -64,7 +64,7 @@ The `sandbox.yaml` SHALL support an optional `build_contexts` list of `name:path
 - **THEN** the extension reports a clear error identifying the offending entry and does not silently ignore it or pass it to `docker build`
 
 ### Requirement: Deep-merge with project precedence
-The extension SHALL deep-merge global and project `sandbox.yaml` so that non-conflicting entries combine and project entries override global entries on key conflict. This applies to `mounts` (keyed by container target), `env` (keyed by variable name), and `build_contexts` (keyed by name).
+The extension SHALL deep-merge global and project `sandbox.yaml` so that non-conflicting entries combine and project entries override global entries on key conflict. This applies to `mounts` (keyed by container target), `env` (keyed by variable name), `build_contexts` (keyed by name), and, as plain scalar values (not keyed collections), `disabled`, `skip_secret_scan`, and `secret_scan_timeout_ms`: when both scopes set one of these three keys, the project's value wins outright, matching the `mounts`/`env` conflict rule rather than the additive-union merge used by `secret_paths`/`allow_secret_paths`.
 
 #### Scenario: Additive merge
 - **WHEN** global mounts include `.pi` and project mounts include `.ssh` (different targets)
@@ -81,6 +81,14 @@ The extension SHALL deep-merge global and project `sandbox.yaml` so that non-con
 #### Scenario: Build context name conflict resolved by project
 - **WHEN** global and project `build_contexts` both declare an entry with the same name but different paths
 - **THEN** the project's path wins for that name, matching the `mounts`/`env` conflict rule
+
+#### Scenario: Scalar scan-budget keys resolved by project
+- **WHEN** the global `sandbox.yaml` sets `secret_scan_timeout_ms: 5000` and the project `sandbox.yaml` sets `secret_scan_timeout_ms: 30000`
+- **THEN** the effective timeout for that project is `30000`
+
+#### Scenario: disabled set globally can be overridden per project
+- **WHEN** the global `sandbox.yaml` sets `disabled: true` and a project's `sandbox.yaml` sets `disabled: false`
+- **THEN** that project's sandbox launches normally
 
 ### Requirement: Default HOME env passthrough
 The extension SHALL include `HOME` in the default set of environment variables passed through from the host to the container, so the container's `HOME` defaults to the host user's value (env var only — the home directory is NOT mounted) unless overridden by `sandbox.yaml`. Explicit `env` entries in `sandbox.yaml` (host passthrough by name or literal `NAME=value`) SHALL override this default.
@@ -167,4 +175,15 @@ Unlike `mounts` (merged by container target) and `env` (merged by variable name)
 #### Scenario: Project allow_secret_paths overrides a global secret_paths entry
 - **WHEN** the global `sandbox.yaml` lists `secret_paths: ["build/*.key"]` and the project `sandbox.yaml` lists `allow_secret_paths: ["build/*.key"]`
 - **THEN** paths matching `build/*.key` are not masked for that project
+
+### Requirement: Sandbox disable and scan-budget schema
+The `sandbox.yaml` SHALL support three additional optional top-level scalar keys, independent of the `mounts`/`env`/`build_contexts`/`secret_paths`/`allow_secret_paths` lists: `disabled` (boolean, default `false`), `skip_secret_scan` (boolean, default `false`), and `secret_scan_timeout_ms` (positive integer, default `5000`). An invalid value (wrong type, or a non-positive `secret_scan_timeout_ms`) SHALL produce a clear error rather than being silently ignored or coerced.
+
+#### Scenario: Defaults apply with no configuration
+- **WHEN** neither scope's `sandbox.yaml` sets `disabled`, `skip_secret_scan`, or `secret_scan_timeout_ms`
+- **THEN** the extension behaves as `disabled: false`, `skip_secret_scan: false`, `secret_scan_timeout_ms: 5000`
+
+#### Scenario: Invalid timeout value rejected
+- **WHEN** a `sandbox.yaml` sets `secret_scan_timeout_ms: 0` or a negative number
+- **THEN** the extension reports a clear error rather than using that value
 
