@@ -11,7 +11,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
 import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
-import { parse as parseYaml } from "yaml";
+import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { BASE_IMAGE_TAG, type BuildContext, type Mount, type SecretMask } from "./docker.ts";
 import { effectiveSecretPatterns } from "./secrets.ts";
 
@@ -36,6 +36,25 @@ export interface SandboxYaml {
 	secret_paths?: string[];
 	/** Patterns exempted from masking, including built-in defaults. */
 	allow_secret_paths?: string[];
+	/**
+	 * Skip the sandbox entirely for this project: the session runs as if
+	 * `/sandbox:toggle` had already been switched off before launch. Plain
+	 * scalar, project-overrides-global (see `mergeConfig`). Default `false`.
+	 */
+	disabled?: boolean;
+	/**
+	 * Launch and mount the project tree normally, but never run the
+	 * secret-path scan (no masks are ever computed). Plain scalar,
+	 * project-overrides-global (see `mergeConfig`). Default `false`.
+	 */
+	skip_secret_scan?: boolean;
+	/**
+	 * Wall-clock budget, in milliseconds, for the secret-path scan (see the
+	 * `docker-sandbox-scan-budget` capability). Plain scalar,
+	 * project-overrides-global (see `mergeConfig`). Must be a positive
+	 * integer. Default `5000`.
+	 */
+	secret_scan_timeout_ms?: number;
 }
 
 export interface MergedConfig {
@@ -46,6 +65,12 @@ export interface MergedConfig {
 	buildContexts: BuildContext[];
 	/** Effective secret-path glob patterns: defaults + secret_paths, minus allow_secret_paths. */
 	secretPatterns: string[];
+	/** Effective `disabled`. Default `false`. See the `docker-sandbox-scan-budget` capability. */
+	disabled: boolean;
+	/** Effective `skip_secret_scan`. Default `false`. See the `docker-sandbox-scan-budget` capability. */
+	skipSecretScan: boolean;
+	/** Effective `secret_scan_timeout_ms`. Default `5000`. See the `docker-sandbox-scan-budget` capability. */
+	secretScanTimeoutMs: number;
 }
 
 export interface ResolvedConfig extends MergedConfig {
@@ -257,6 +282,28 @@ export function resolveBuildContexts(yaml: SandboxYaml, scope: "global" | "proje
 	return out;
 }
 
+/**
+ * Validate the three scan-budget scalar keys on one scope's parsed yaml.
+ * Throws a clear, scope-labeled error (matching `resolveBuildContexts`'s
+ * existing error style) rather than silently ignoring or coercing an invalid
+ * value. See the `docker-sandbox-config` capability's "Sandbox disable and
+ * scan-budget schema" requirement.
+ */
+export function validateScanBudgetKeys(yaml: SandboxYaml, scope: "global" | "project"): void {
+	if (yaml.disabled !== undefined && typeof yaml.disabled !== "boolean") {
+		throw new Error(`Invalid ${scope} disabled value "${yaml.disabled}": must be a boolean.`);
+	}
+	if (yaml.skip_secret_scan !== undefined && typeof yaml.skip_secret_scan !== "boolean") {
+		throw new Error(`Invalid ${scope} skip_secret_scan value "${yaml.skip_secret_scan}": must be a boolean.`);
+	}
+	if (yaml.secret_scan_timeout_ms !== undefined) {
+		const v = yaml.secret_scan_timeout_ms;
+		if (typeof v !== "number" || !Number.isInteger(v) || v <= 0) {
+			throw new Error(`Invalid ${scope} secret_scan_timeout_ms value "${v}": must be a positive integer.`);
+		}
+	}
+}
+
 /** Resolve one env entry into a "NAME=value" literal. */
 function resolveEnvEntry(entry: string): string | null {
 	const eq = entry.indexOf("=");
@@ -286,6 +333,9 @@ export const DEFAULT_ENV_PASSTHROUGH = ["HOME"];
  * not keyed" requirement.
  */
 export function mergeConfig(global: SandboxYaml, project: SandboxYaml): MergedConfig {
+	validateScanBudgetKeys(global, "global");
+	validateScanBudgetKeys(project, "project");
+
 	// Mounts keyed by container target for conflict resolution.
 	const mountsByTarget = new Map<string, Mount>();
 	for (const spec of global.mounts ?? []) {
@@ -327,12 +377,48 @@ export function mergeConfig(global: SandboxYaml, project: SandboxYaml): MergedCo
 	];
 	const secretPatterns = effectiveSecretPatterns(secretPathsUnion, allowSecretPathsUnion);
 
+	// disabled/skip_secret_scan/secret_scan_timeout_ms: plain scalars, project
+	// wins outright when both scopes set one, matching the mounts/env conflict
+	// rule rather than secret_paths' additive-union merge. `??` falls through
+	// only on null/undefined, so an explicit `false` at project scope correctly
+	// overrides a global `true` instead of being treated as "unset".
+	const disabled = project.disabled ?? global.disabled ?? false;
+	const skipSecretScan = project.skip_secret_scan ?? global.skip_secret_scan ?? false;
+	const secretScanTimeoutMs = project.secret_scan_timeout_ms ?? global.secret_scan_timeout_ms ?? 5000;
+
 	return {
 		mounts: [...mountsByTarget.values()],
 		env: [...envByName.values()],
 		buildContexts: [...buildContextsByName.values()],
 		secretPatterns,
+		disabled,
+		skipSecretScan,
+		secretScanTimeoutMs,
 	};
+}
+
+/**
+ * Patch exactly one of the two persistable scan-budget keys into the
+ * *project*-scope `sandbox.yaml` on disk, preserving every other key
+ * untouched. Used by the truncated-scan "always in this directory" choices
+ * (see the `docker-sandbox-scan-budget` capability's "Persisted choices
+ * write to project-scope config" requirement). Deliberately narrower than
+ * `sandbox_edit`'s "content is the full file" contract: this write path is
+ * extension-initiated in direct response to one menu selection, not an
+ * agent-submitted full-file replace, so a full-file overwrite would risk
+ * silently dropping unrelated keys the agent never saw. Always targets
+ * project scope, never global.
+ */
+export function patchProjectSandboxYaml(
+	cwd: string,
+	key: "disabled" | "skip_secret_scan",
+	value: boolean,
+): void {
+	const paths = projectPaths(cwd);
+	const current = parseSandboxYaml(paths.yaml);
+	const updated: SandboxYaml = { ...current, [key]: value };
+	if (!existsSync(paths.dir)) mkdirSync(paths.dir, { recursive: true });
+	writeFileSync(paths.yaml, stringifyYaml(updated), "utf-8");
 }
 
 export const SECRET_MASK_EMPTY_FILE_NAME = "secret-mask-empty";

@@ -51,6 +51,10 @@ pi -e ./docker-sandbox
 - **Secret-path masking, on by default:** known secret-like paths (`.env`, SSH/cloud
   keys, credential files) are shadowed inside the container even though they live in
   the mounted project tree — see [Secret path masking](#secret-path-masking-default-on).
+- **Bounded scan, explicit fallback on timeout:** the secret-path scan has a 5s
+  default wall-clock budget; a scan that doesn't finish in time blocks launch and
+  prompts for an explicit choice (or hard-blocks headlessly) rather than launching
+  unmasked or unbounded — see [Scan budget and truncated scans](#scan-budget-and-truncated-scans).
 
 ## Config file locations
 
@@ -139,6 +143,12 @@ build_contexts:
 env:
   - GITHUB_TOKEN        # passthrough of the host value
   - NODE_ENV=production # literal
+
+# Scan budget and sandbox on/off (see "Scan budget and truncated scans" below).
+# Plain scalars, project-overrides-global — not merged like the lists above.
+disabled: false             # true: skip the sandbox entirely, run this project on the host
+skip_secret_scan: false     # true: launch normally but never run the secret-path scan
+secret_scan_timeout_ms: 5000 # wall-clock budget for the secret-path scan; must be a positive integer
 ```
 
 Example Dockerfile usage for the `hermes` build context declared above:
@@ -153,11 +163,14 @@ merge by container target, env merges by variable name, and `build_contexts` mer
 name; on conflict the project value wins. `secret_paths` and `allow_secret_paths` are
 the exception: they merge as a **deduplicated union** across scopes instead — a global
 pattern and a project pattern both apply, and the only way to remove a pattern's effect
-(including a built-in default) is to list it in `allow_secret_paths`. `HOME` is passed
-through from the host by default (env var only) so `~` resolves; you can override it
-with an explicit `env` entry. The **global** Dockerfile build only ever sees the global
-scope's `build_contexts` (no project config exists yet at that point); the **project**
-Dockerfile build receives the merged global+project set.
+(including a built-in default) is to list it in `allow_secret_paths`. `disabled`,
+`skip_secret_scan`, and `secret_scan_timeout_ms` merge like `mounts`/`env`: plain
+scalars, and when both scopes set one, the **project** value wins outright (e.g. a
+global `disabled: true` can be overridden back to `false` for one trusted project).
+`HOME` is passed through from the host by default (env var only) so `~` resolves; you
+can override it with an explicit `env` entry. The **global** Dockerfile build only ever
+sees the global scope's `build_contexts` (no project config exists yet at that point);
+the **project** Dockerfile build receives the merged global+project set.
 
 ### Secret path masking (default-on)
 
@@ -191,6 +204,54 @@ container) reads empty content, never the real secret.
   directory mask, so this is never a silent behavior.
 - Writing to a masked path fails with a permission error rather than appearing to
   succeed while being silently discarded.
+
+### Scan budget and truncated scans
+
+The secret-path scan is bounded by a **wall-clock timeout**, `secret_scan_timeout_ms`,
+defaulting to **5000ms**. This is a behavior change if you're upgrading and your
+project's scan today takes longer than that — see the note at the bottom of this
+section.
+
+The timeout is checked often enough that one very large flat directory trips it, not
+just deep recursion. If the scan doesn't finish in time, it is **truncated**: whatever
+matches were found so far are discarded, never used as if they were a complete scan —
+an unfound match would otherwise sit unmasked and readable inside the container.
+
+When a scan truncates in an **interactive** session, the extension blocks launch and
+prompts with exactly five choices:
+
+1. **Continue launching** — re-run the scan for this attempt only, with no timeout,
+   and launch with the resulting complete mask set once it finishes.
+2. **Skip secret masking (this session only)** — launch with the project tree mounted
+   normally and no masks applied; nothing is written to `sandbox.yaml`.
+3. **Run on host (this session only)** — don't launch a container for this session;
+   tool calls run on the host exactly as when `/sandbox:toggle` is off. Nothing is
+   written to `sandbox.yaml`.
+4. **Run on host, always in this directory** — same as #3, and additionally persists
+   `disabled: true` to the **project**-scope `sandbox.yaml`.
+5. **Skip secret masking, always in this directory** — same as #2, and additionally
+   persists `skip_secret_scan: true` to the **project**-scope `sandbox.yaml`.
+
+The two "always" choices patch only that one key into the project `sandbox.yaml` on
+disk (preserving every other key untouched) — never the global file.
+
+In a **headless** session (`-p` / JSON, no UI to prompt) a truncated scan is a **hard
+block**: no prompt, no silent choice picked on your behalf, and no container is
+launched. The error names the project directory and the three keys that resolve it —
+`secret_scan_timeout_ms` (raise the budget), `skip_secret_scan` (launch unmasked), or
+`disabled` (run this project on the host, no container) — matching the existing
+headless-decline pattern used by `sandbox_edit`/`sandbox_reload`.
+
+`sandbox_view` reports the effective `secret_scan_timeout_ms`, whether `skip_secret_scan`
+or `disabled` is currently in effect, and whether the most recent launch's scan was
+truncated (and which choice was taken if so) — distinct from "scan skipped" and from
+"scan found no matches".
+
+> **Upgrading:** every project now has an effective 5000ms scan timeout where none
+> existed before. If your project's scan today takes longer than that, the next
+> launch will hit the interactive prompt (or, headless, a hard error) — pick
+> "Continue launching" once, or set `secret_scan_timeout_ms` in the project
+> `sandbox.yaml` to a higher value so it doesn't happen again.
 
 ## User & permissions
 
@@ -252,7 +313,7 @@ fall through to the host") instead of silently running unsandboxed.
 The extension exposes tools that run on the **host** (never in the container) so the
 agent can inspect and evolve the sandbox:
 
-- `sandbox_view` — show everything in one call: runtime state (container, image, user, trust, toggle enabled/disabled, mounts, masked secret paths, build contexts, env) plus the full contents of the global and project `Dockerfile.sandbox` and `sandbox.yaml` (no approval).
+- `sandbox_view` — show everything in one call: runtime state (container, image, user, trust, toggle enabled/disabled, mounts, masked secret paths, scan-budget state, build contexts, env) plus the full contents of the global and project `Dockerfile.sandbox` and `sandbox.yaml` (no approval).
 - `sandbox_edit` — overwrite a config file (**requires approval**). Takes `scope` (`global`|`project`) and `file` (`dockerfile`|`yaml`):
   - editing a `Dockerfile.sandbox` rebuilds the image **and** relaunches the container;
   - editing a `sandbox.yaml` relaunches the container only.

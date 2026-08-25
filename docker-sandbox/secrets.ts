@@ -126,6 +126,31 @@ export function effectiveSecretPatterns(secretPaths: string[], allowSecretPaths:
 	return [...combined].filter((p) => !allowed.has(p));
 }
 
+export interface ScanSecretPathsOptions {
+	/**
+	 * Wall-clock budget for the whole scan, in milliseconds. `0` or `undefined`
+	 * means unbounded (today's behavior). See the `docker-sandbox-scan-budget`
+	 * capability.
+	 */
+	timeoutMs?: number;
+	/** Clock used to check the deadline. Defaults to `Date.now`; overridable in tests. */
+	now?: () => number;
+}
+
+export interface ScanSecretPathsResult {
+	masks: SecretMask[];
+	/**
+	 * `true` when the wall-clock timeout elapsed before the walk finished. A
+	 * truncated result's `masks` is always `[]` — the matches found before the
+	 * timeout are never a safe substitute for a complete scan, so the caller
+	 * can never mistake a partial list for a complete one.
+	 */
+	truncated: boolean;
+}
+
+/** How often (in scanned entries) the deadline is re-checked inside one directory's loop. */
+const DEADLINE_CHECK_INTERVAL = 256;
+
 /**
  * Walk `root` recursively and return every path matching `patterns`, tagged
  * by kind (`"dir"` for directories, `"file"` for anything else, including
@@ -134,19 +159,45 @@ export function effectiveSecretPatterns(secretPaths: string[], allowSecretPaths:
  * into. Symlinks are matched by their own directory-entry type — `readdirSync`
  * with `withFileTypes` reports the entry itself, never following it — so a
  * symlink named `.env` is masked at that path regardless of its target.
+ *
+ * Bounded by `opts.timeoutMs` (wall-clock, `0`/`undefined` = unbounded). The
+ * deadline is checked at the top of every recursive `walk()` call — bounding
+ * deep recursion — and every `DEADLINE_CHECK_INTERVAL` entries inside a
+ * single directory's loop — bounding one very large flat directory that
+ * never recurses. Once tripped, every subsequent `walk()` call short-circuits
+ * immediately without another `readdirSync`, and the result is truncated:
+ * `{ masks: [], truncated: true }`, never the partial matches found so far.
  */
-export function scanSecretPaths(root: string, patterns: readonly string[]): SecretMask[] {
-	if (patterns.length === 0) return [];
+export function scanSecretPaths(
+	root: string,
+	patterns: readonly string[],
+	opts?: ScanSecretPathsOptions,
+): ScanSecretPathsResult {
+	if (patterns.length === 0) return { masks: [], truncated: false };
+	const now = opts?.now ?? Date.now;
+	const timeoutMs = opts?.timeoutMs ?? 0;
+	const deadline = timeoutMs > 0 ? now() + timeoutMs : Number.POSITIVE_INFINITY;
 	const masks: SecretMask[] = [];
+	let truncated = false;
 
 	function walk(dir: string, relSegments: string[]): void {
+		if (truncated) return;
+		if (now() >= deadline) {
+			truncated = true;
+			return;
+		}
 		let entries: Dirent[];
 		try {
 			entries = readdirSync(dir, { withFileTypes: true });
 		} catch {
 			return; // unreadable directory: skip rather than fail the whole scan
 		}
-		for (const entry of entries) {
+		for (let i = 0; i < entries.length; i++) {
+			if (i % DEADLINE_CHECK_INTERVAL === 0 && now() >= deadline) {
+				truncated = true;
+				return;
+			}
+			const entry = entries[i];
 			const isDir = entry.isDirectory();
 			const childRel = [...relSegments, entry.name];
 			if (isDir && SCAN_SKIP_DIRS.has(entry.name)) continue; // never descend into vendor dirs
@@ -154,10 +205,13 @@ export function scanSecretPaths(root: string, patterns: readonly string[]): Secr
 				masks.push({ container: join(root, ...childRel), kind: isDir ? "dir" : "file" });
 				continue; // a masked directory fully shadows its contents; no need to scan inside it
 			}
-			if (isDir) walk(join(dir, entry.name), childRel);
+			if (isDir) {
+				walk(join(dir, entry.name), childRel);
+				if (truncated) return;
+			}
 		}
 	}
 
 	walk(root, []);
-	return masks;
+	return truncated ? { masks: [], truncated: true } : { masks, truncated: false };
 }

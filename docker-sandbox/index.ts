@@ -27,7 +27,9 @@ import {
 	globalPaths,
 	mainWorktreeGitDir,
 	mergeConfig,
+	type MergedConfig,
 	parseSandboxYaml,
+	patchProjectSandboxYaml,
 	projectPaths,
 	resolveBuildContexts,
 	resolveProjectFile,
@@ -45,6 +47,7 @@ import {
 	projectImageTag,
 	removeContainer,
 	runContainer,
+	type SecretMask,
 } from "./docker.ts";
 import { scanSecretPaths } from "./secrets.ts";
 import {
@@ -61,6 +64,44 @@ interface SandboxState {
 	projectTrusted: boolean;
 	/** `uid:gid` mapping for docker `--user`, or undefined on non-POSIX hosts. */
 	user?: string;
+}
+
+/**
+ * Outcome of the most recent launch's secret-path scan, for `sandbox_view` to
+ * report (task 3.6 / 4.3). `null` means no scan has been attempted yet this
+ * session (e.g. before the first launch, or when `disabled` skipped it —
+ * `sandbox_view` reports that case separately from the effective config,
+ * not via this field). See the `docker-sandbox-scan-budget` capability.
+ */
+type ScanOutcome =
+	| "complete"
+	| "skipped"
+	| "truncated-then-continue"
+	| "truncated-then-skip-session"
+	| "truncated-then-host-session"
+	| "truncated-then-host-always"
+	| "truncated-then-skip-always";
+
+/** Human-readable description of `ScanOutcome`, distinct from "scan skipped" and "scan found no matches". */
+function describeScanOutcome(outcome: ScanOutcome | null): string {
+	switch (outcome) {
+		case null:
+			return "(no scan has been attempted yet this session)";
+		case "complete":
+			return "completed within the timeout; not truncated";
+		case "skipped":
+			return "not run (skip_secret_scan is set)";
+		case "truncated-then-continue":
+			return 'truncated, then completed without a timeout after choosing "Continue launching"';
+		case "truncated-then-skip-session":
+			return "truncated; masking skipped for this session by user choice";
+		case "truncated-then-host-session":
+			return "truncated; user chose to run on host for this session instead";
+		case "truncated-then-host-always":
+			return 'truncated; user chose "Run on host, always in this directory" (persisted to project sandbox.yaml)';
+		case "truncated-then-skip-always":
+			return 'truncated; user chose "Skip secret masking, always in this directory" (persisted to project sandbox.yaml)';
+	}
 }
 
 /**
@@ -87,6 +128,9 @@ export default function (pi: ExtensionAPI) {
 	// Session-local on/off switch for tool routing. Reset to true at the top of
 	// every session_start; not persisted to disk. See docker-sandbox-toggle spec.
 	let enabled = true;
+	// Outcome of the most recent launch's secret-path scan, for sandbox_view.
+	// Reset to null at the top of every session_start. See ScanOutcome above.
+	let lastScanOutcome: ScanOutcome | null = null;
 	const ready = () => enabled && state?.container != null;
 	// Fail-closed check: the sandbox is enabled but no container is running
 	// (launch failed, Docker unavailable, mid-relaunch). In this state tool
@@ -101,9 +145,27 @@ export default function (pi: ExtensionAPI) {
 		return { content: [{ type: "text" as const, text: BLOCKED_MESSAGE }], isError: true };
 	}
 
+	/**
+	 * Switch the session to host-fallback mode: flips the session-local
+	 * `enabled` flag off and reports status/notify exactly like
+	 * `/sandbox:toggle`-off. Shared by the manual toggle, a `disabled: true`
+	 * config (session start or relaunch), and the two "Run on host" truncated-
+	 * scan choices, so every path into host-fallback reports identically.
+	 */
+	function enterHostFallback(ctx: ExtensionContext): void {
+		enabled = false;
+		ctx.ui.setStatus("docker-sandbox", ctx.ui.theme.fg("warning", "🐳 Sandbox disabled (host)"));
+		ctx.ui.notify(
+			state?.container
+				? "Docker sandbox disabled; tool calls will run on the host. The container is left running."
+				: "Docker sandbox disabled; tool calls will intentionally run on the host until re-enabled.",
+			"warning",
+		);
+	}
+
 	// ---- Config resolution -------------------------------------------------
 
-	function resolveConfig(ctx: ExtensionContext): { config: ResolvedConfig; projectTrusted: boolean } {
+	function resolveConfig(ctx: ExtensionContext): { config: MergedConfig; projectTrusted: boolean } {
 		const gp = globalPaths();
 		const globalYaml = parseSandboxYaml(gp.yaml);
 		const trusted = ctx.isProjectTrusted();
@@ -128,15 +190,92 @@ export default function (pi: ExtensionAPI) {
 		mounts.push({ host: ctx.cwd, container: ctx.cwd, mode: "rw" });
 		if (worktreeGitDir) mounts.push({ host: worktreeGitDir, container: worktreeGitDir, mode: "rw" });
 
-		// Scan the live project tree for secret-like paths matching the effective
-		// pattern set and compute the masks to layer on top of `mounts` at launch
-		// time. See the docker-sandbox-secret-masking capability.
-		const masks = scanSecretPaths(ctx.cwd, merged.secretPatterns);
-
+		// No scan here: resolveConfig stays synchronous. The project-tree scan is
+		// bounded by a wall-clock budget and, on truncation, needs to await a
+		// ctx.ui.select — see resolveLaunchMasks, called from launchContainer.
 		return {
-			config: { mounts, env: merged.env, buildContexts: merged.buildContexts, secretPatterns: merged.secretPatterns, masks },
+			config: { ...merged, mounts },
 			projectTrusted: trusted,
 		};
+	}
+
+	/**
+	 * Resolve the mask set for one launch attempt, applying `disabled`/
+	 * `skip_secret_scan` config and the truncated-scan block/choice flow (see
+	 * the `docker-sandbox-scan-budget` capability). Called from
+	 * `launchContainer`, so shared by both it and `relaunchContainer` (which
+	 * calls `launchContainer` internally). Returns `null` when the launch must
+	 * be aborted in favor of host-fallback, which this function has already
+	 * applied via `enterHostFallback` — callers must not build or run anything
+	 * in that case. Throws (never prompts, never silently degrades) when the
+	 * scan truncates in a session with no UI.
+	 */
+	async function resolveLaunchMasks(ctx: ExtensionContext, config: MergedConfig): Promise<SecretMask[] | null> {
+		if (config.disabled) {
+			enterHostFallback(ctx);
+			return null;
+		}
+		if (config.skipSecretScan) {
+			lastScanOutcome = "skipped";
+			return [];
+		}
+
+		const first = scanSecretPaths(ctx.cwd, config.secretPatterns, { timeoutMs: config.secretScanTimeoutMs });
+		if (!first.truncated) {
+			lastScanOutcome = "complete";
+			return first.masks;
+		}
+
+		// Truncated: never launch with the partial matches found so far.
+		const keysHint =
+			"`secret_scan_timeout_ms` (raise the budget), `skip_secret_scan: true` (launch unmasked), or `disabled: true` (run this project on the host, no container)";
+		if (!ctx.hasUI) {
+			throw new Error(
+				`Docker sandbox: the secret-path scan of ${ctx.cwd} did not finish within ${config.secretScanTimeoutMs}ms, and this headless session has no UI to prompt for a choice. ` +
+					`Set one of the following in sandbox.yaml (project scope, ${projectPaths(ctx.cwd).yaml}) to resolve this: ${keysHint}.`,
+			);
+		}
+
+		const CONTINUE = "Continue launching";
+		const SKIP_SESSION = "Skip secret masking (this session only)";
+		const HOST_SESSION = "Run on host (this session only)";
+		const HOST_ALWAYS = "Run on host, always in this directory";
+		const SKIP_ALWAYS = "Skip secret masking, always in this directory";
+		const choice = await ctx.ui.select(
+			`Docker sandbox: the secret-path scan of ${ctx.cwd} did not finish within ${config.secretScanTimeoutMs}ms. How should this launch proceed?`,
+			[CONTINUE, SKIP_SESSION, HOST_SESSION, HOST_ALWAYS, SKIP_ALWAYS],
+		);
+
+		switch (choice) {
+			case CONTINUE: {
+				const full = scanSecretPaths(ctx.cwd, config.secretPatterns); // unbounded
+				lastScanOutcome = "truncated-then-continue";
+				return full.masks;
+			}
+			case SKIP_SESSION:
+				lastScanOutcome = "truncated-then-skip-session";
+				return [];
+			case HOST_SESSION:
+				enterHostFallback(ctx);
+				lastScanOutcome = "truncated-then-host-session";
+				return null;
+			case HOST_ALWAYS:
+				patchProjectSandboxYaml(ctx.cwd, "disabled", true);
+				enterHostFallback(ctx);
+				lastScanOutcome = "truncated-then-host-always";
+				return null;
+			case SKIP_ALWAYS:
+				patchProjectSandboxYaml(ctx.cwd, "skip_secret_scan", true);
+				lastScanOutcome = "truncated-then-skip-always";
+				return [];
+			default:
+				// Dialog dismissed with no selection: fail closed rather than
+				// guessing which of the five choices the user meant.
+				throw new Error(
+					`Docker sandbox: the secret-path scan of ${ctx.cwd} did not finish within ${config.secretScanTimeoutMs}ms and no choice was made. ` +
+						`Retry, or set one of ${keysHint} in sandbox.yaml.`,
+				);
+		}
 	}
 
 	// ---- Image selection + build ------------------------------------------
@@ -194,14 +333,19 @@ export default function (pi: ExtensionAPI) {
 
 	async function launchContainer(ctx: ExtensionContext): Promise<void> {
 		const { config, projectTrusted } = resolveConfig(ctx);
+		// disabled/skip_secret_scan config and the truncated-scan block/choice flow
+		// (see resolveLaunchMasks). `null` means host-fallback was already applied
+		// — nothing left to build or run for this launch.
+		const masks = await resolveLaunchMasks(ctx, config);
+		if (masks === null) return;
 		const image = await selectAndBuildImage(ctx, projectTrusted, config.buildContexts);
 		const name = containerName(ctx.cwd, ctx.sessionManager.getSessionId?.() ?? String(process.pid));
 		const user = resolveHostUser();
 		const emptyMaskFile = ensureSecretMaskEmptyFile();
 		// Remove any stale container with the same name before launching.
 		await removeContainer(name);
-		await runContainer(name, image, config.mounts, config.env, ctx.cwd, user, config.masks, emptyMaskFile);
-		state = { container: name, image, config, projectTrusted, user };
+		await runContainer(name, image, config.mounts, config.env, ctx.cwd, user, masks, emptyMaskFile);
+		state = { container: name, image, config: { ...config, masks }, projectTrusted, user };
 		ctx.ui.setStatus("docker-sandbox", ctx.ui.theme.fg("accent", `🐳 Sandbox: ${image}`));
 		ctx.ui.notify(`Docker sandbox ready (${image})`, "info");
 	}
@@ -248,13 +392,7 @@ export default function (pi: ExtensionAPI) {
 				);
 			}
 		} else {
-			ctx.ui.setStatus("docker-sandbox", ctx.ui.theme.fg("warning", "🐳 Sandbox disabled (host)"));
-			ctx.ui.notify(
-				state?.container
-					? "Docker sandbox disabled; tool calls will run on the host. The container is left running."
-					: "Docker sandbox disabled; tool calls will intentionally run on the host until re-enabled.",
-				"warning",
-			);
+			enterHostFallback(ctx);
 		}
 	}
 
@@ -265,14 +403,29 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", async (_event, ctx) => {
 		enabled = true;
+		lastScanOutcome = null;
 		ensureDefaultDockerfile();
-		const err = await dockerAvailable();
-		if (err) {
-			ctx.ui.setStatus("docker-sandbox", ctx.ui.theme.fg("error", "🐳 Docker unavailable"));
-			ctx.ui.notify(`Docker sandbox disabled: ${err}`, "error");
-			return;
-		}
 		try {
+			// Check `disabled` before ever touching Docker: a project configured with
+			// `disabled: true` must not depend on Docker being installed at all. This
+			// mirrors the check resolveLaunchMasks does for the relaunch path, but
+			// runs first here so session start never calls dockerAvailable() for a
+			// disabled project. Wrapped in the same try/catch as the rest of launch
+			// so a config error (e.g. an invalid build_contexts entry) still surfaces
+			// as the standard failure status/notify instead of an uncaught throw.
+			// See the docker-sandbox-scan-budget capability's "disabled config skips
+			// the sandbox for the session" requirement.
+			const { config: precheckConfig } = resolveConfig(ctx);
+			if (precheckConfig.disabled) {
+				enterHostFallback(ctx);
+				return;
+			}
+			const err = await dockerAvailable();
+			if (err) {
+				ctx.ui.setStatus("docker-sandbox", ctx.ui.theme.fg("error", "🐳 Docker unavailable"));
+				ctx.ui.notify(`Docker sandbox disabled: ${err}`, "error");
+				return;
+			}
 			await launchContainer(ctx);
 		} catch (e) {
 			state = null;
@@ -475,10 +628,32 @@ export default function (pi: ExtensionAPI) {
 			const sectionHeader = (label: string, resolved: { path: string; source: "local" | "main-worktree" }) =>
 				resolved.source === "main-worktree" ? `${label} (inherited from ${resolved.path})` : label;
 
+			// Fresh, cheap, synchronous re-resolve of the effective config — not the
+			// (possibly stale, pre-launch) state.config — so scan-budget fields are
+			// accurate even before any container has ever launched this session.
+			// Guarded: sandbox_view is the tool for diagnosing a broken sandbox.yaml
+			// (bad secret_scan_timeout_ms, invalid build_contexts, ...), so a config
+			// error here must not stop it from showing the raw file contents below.
+			let liveConfig: MergedConfig | null = null;
+			let liveConfigError: string | null = null;
+			try {
+				liveConfig = resolveConfig(ctx).config;
+			} catch (e) {
+				liveConfigError = e instanceof Error ? e.message : String(e);
+			}
+
 			const stateLines: string[] = [];
-			if (!state) {
-				const err = await dockerAvailable();
-				stateLines.push(err ? `Sandbox inactive: ${err}` : "Sandbox not yet started.");
+			if (liveConfigError) {
+				stateLines.push(`Config error (fix sandbox.yaml below, then re-run sandbox_view): ${liveConfigError}`);
+			} else if (!state) {
+				if (liveConfig?.disabled) {
+					stateLines.push(
+						"Sandbox disabled via project config (`disabled: true`); tool calls run on the host for this session.",
+					);
+				} else {
+					const err = await dockerAvailable();
+					stateLines.push(err ? `Sandbox inactive: ${err}` : "Sandbox not yet started.");
+				}
 			} else {
 				stateLines.push(
 					`Container: ${state.container}`,
@@ -489,14 +664,29 @@ export default function (pi: ExtensionAPI) {
 					`Mounts:`,
 					...state.config.mounts.map((m) => `  ${m.host} -> ${m.container} (${m.mode})`),
 					`Masked paths (secret-like, never readable in the container):`,
-					...(state.config.masks.length > 0
-						? state.config.masks.map((m) => `  ${m.container} (${m.kind})`)
-						: ["  (none)"]),
+					...(state.config.skipSecretScan
+						? ["  (scan skipped — skip_secret_scan is set)"]
+						: state.config.masks.length > 0
+							? state.config.masks.map((m) => `  ${m.container} (${m.kind})`)
+							: ["  (none — scan found no matches)"]),
 					`Build contexts:`,
 					...(state.config.buildContexts.length > 0
 						? state.config.buildContexts.map((c) => `  ${c.name} -> ${c.path}`)
 						: ["  (none)"]),
 					`Env (names): ${state.config.env.map((e) => e.slice(0, e.indexOf("="))).join(", ") || "(none)"}`,
+				);
+			}
+			if (liveConfig) {
+				stateLines.push(
+					`Secret scan timeout: ${liveConfig.secretScanTimeoutMs}ms`,
+					`Secret scan: ${
+						liveConfig.disabled
+							? "n/a (sandbox disabled via config)"
+							: liveConfig.skipSecretScan
+								? "skipped (skip_secret_scan: true)"
+								: "enabled"
+					}`,
+					`Most recent scan: ${liveConfig.disabled ? "not run (sandbox disabled via config)" : describeScanOutcome(lastScanOutcome)}`,
 				);
 			}
 

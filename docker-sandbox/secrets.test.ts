@@ -120,8 +120,12 @@ describe("scanSecretPaths", () => {
 	symlinkSync("/etc/hostname", join(root, "id_ed25519"));
 
 	const patterns = effectiveSecretPatterns([], []);
-	const masks = scanSecretPaths(root, patterns);
+	const { masks, truncated } = scanSecretPaths(root, patterns);
 	const byPath = new Map(masks.map((m) => [m.container, m.kind]));
+
+	test("an unbounded scan is never truncated", () => {
+		assert.equal(truncated, false);
+	});
 
 	test("masks the root .env file", () => {
 		assert.equal(byPath.get(join(root, ".env")), "file");
@@ -162,7 +166,113 @@ describe("scanSecretPaths", () => {
 	});
 
 	test("returns no masks when the pattern set is empty", () => {
-		assert.deepEqual(scanSecretPaths(root, []), []);
+		assert.deepEqual(scanSecretPaths(root, []), { masks: [], truncated: false });
+	});
+});
+
+describe("scanSecretPaths timeout and truncation (task 1.3/1.4, docker-sandbox-scan-budget)", () => {
+	// Its own small fixture, independent of the "scanSecretPaths" describe
+	// block above (whose `root`/`patterns` are local to that callback).
+	const root = mkdtempSync(join(tmpdir(), "secret-mask-budget-"));
+	after(() => rmSync(root, { recursive: true, force: true }));
+	writeFileSync(join(root, ".env"), "SECRET=1");
+	const patterns = effectiveSecretPatterns([], []);
+
+	// A separate, slightly larger (but still small) real-clock fixture: many
+	// subdirectories force many real readdirSync syscalls, so the walk
+	// reliably takes a fraction of a millisecond to a few milliseconds of
+	// *real* wall-clock time — long enough that a 1ms real-clock timeout
+	// (task 5.2, no fake `now`) trips deterministically, without needing a
+	// huge fixture or any real sleeping.
+	const slowerRoot = mkdtempSync(join(tmpdir(), "secret-mask-budget-real-"));
+	after(() => rmSync(slowerRoot, { recursive: true, force: true }));
+	for (let i = 0; i < 300; i++) {
+		const dir = join(slowerRoot, `d${i}`);
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "f.txt"), "");
+	}
+	writeFileSync(join(slowerRoot, ".env"), "SECRET=1");
+
+	// Fake-clock tests: no real sleeping, no huge fixture. `now` is a stepping
+	// function so every deadline check advances the clock deterministically.
+	function steppingClock(stepMs: number): () => number {
+		let t = 0;
+		return () => {
+			const current = t;
+			t += stepMs;
+			return current;
+		};
+	}
+
+	test("trips on deep recursion (deadline checked at the top of walk())", () => {
+		const root = mkdtempSync(join(tmpdir(), "secret-mask-deep-"));
+		try {
+			// A chain of nested single-child directories, deep enough that the
+			// fake clock (advancing 1ms per walk()-entry) exceeds a 5ms budget
+			// long before the bottom is reached.
+			let dir = root;
+			for (let i = 0; i < 50; i++) {
+				dir = join(dir, `d${i}`);
+				mkdirSync(dir, { recursive: true });
+			}
+			writeFileSync(join(dir, ".env"), "SECRET=1");
+
+			const result = scanSecretPaths(root, effectiveSecretPatterns([], []), {
+				timeoutMs: 5,
+				now: steppingClock(1),
+			});
+			assert.deepEqual(result, { masks: [], truncated: true });
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	test("trips inside one large flat directory (every ~256 entries, not just once per directory)", () => {
+		const root = mkdtempSync(join(tmpdir(), "secret-mask-flat-"));
+		try {
+			// A single flat directory with more than DEADLINE_CHECK_INTERVAL (256)
+			// entries. The fake clock only advances a meaningful amount every 256th
+			// check, so tripping here proves the mid-loop check fires, not just the
+			// top-of-walk() check (which only runs once for this directory).
+			for (let i = 0; i < 1000; i++) {
+				writeFileSync(join(root, `file-${i}.txt`), "");
+			}
+			let calls = 0;
+			const now = () => {
+				calls++;
+				// Only cross the deadline once the mid-loop check has fired at least
+				// once (i.e. after more than 256 entries have been scanned).
+				return calls > 2 ? 100 : 0;
+			};
+			const result = scanSecretPaths(root, effectiveSecretPatterns([], []), { timeoutMs: 10, now });
+			assert.deepEqual(result, { masks: [], truncated: true });
+			// The loop must not have scanned all 1000 entries before tripping.
+			assert.ok(calls < 1000, `expected the mid-loop check to trip before scanning all entries, checked ${calls} times`);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	test("a near-zero real-clock timeout truncates a real (small) fixture", () => {
+		// Real-clock smoke test (task 5.2): no fake clock, no fake fixture size —
+		// just a genuinely tiny (1ms) budget against `slowerRoot`.
+		const result = scanSecretPaths(slowerRoot, patterns, { timeoutMs: 1 });
+		assert.equal(result.truncated, true);
+		assert.deepEqual(result.masks, []);
+	});
+
+	test("timeoutMs: 0 is unbounded and behaves exactly as today", () => {
+		const result = scanSecretPaths(root, patterns, { timeoutMs: 0 });
+		assert.equal(result.truncated, false);
+		assert.equal(result.masks.length, 1);
+		assert.equal(result.masks[0].container, join(root, ".env"));
+	});
+
+	test("omitting opts entirely is unbounded and behaves exactly as today", () => {
+		const result = scanSecretPaths(root, patterns);
+		assert.equal(result.truncated, false);
+		assert.equal(result.masks.length, 1);
+		assert.equal(result.masks[0].container, join(root, ".env"));
 	});
 });
 
@@ -185,9 +295,10 @@ describe("scanSecretPaths performance (task 3.2 sanity check)", () => {
 
 	test("skips a large vendor tree quickly and still finds the real match", () => {
 		const start = Date.now();
-		const masks = scanSecretPaths(root, effectiveSecretPatterns([], []));
+		const { masks, truncated } = scanSecretPaths(root, effectiveSecretPatterns([], []));
 		const elapsedMs = Date.now() - start;
 		assert.ok(elapsedMs < 2000, `expected the scan to skip node_modules quickly, took ${elapsedMs}ms`);
+		assert.equal(truncated, false);
 		assert.equal(masks.length, 1);
 		assert.equal(masks[0].container, join(root, ".env"));
 	});
