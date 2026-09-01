@@ -1,10 +1,20 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { parse as parseYaml } from "yaml";
-import { mergeConfig, patchProjectSandboxYaml, projectPaths, type SandboxYaml, validateScanBudgetKeys } from "./config.ts";
+import {
+	ensureDefaultDockerfile,
+	ensureProjectConfigDir,
+	globalPaths,
+	isUnderProtectedConfigDir,
+	mergeConfig,
+	patchProjectSandboxYaml,
+	projectPaths,
+	type SandboxYaml,
+	validateScanBudgetKeys,
+} from "./config.ts";
 
 describe("validateScanBudgetKeys (task 2.2)", () => {
 	test("accepts a fully valid scope", () => {
@@ -202,5 +212,109 @@ describe("patchProjectSandboxYaml (task 2.5)", () => {
 			// global agent directory.
 			assert.ok(dir.startsWith(cwd));
 		});
+	});
+});
+
+// Isolate every test below from the real ~/.pi/agent/extensions/docker-sandbox
+// by pointing PI_CODING_AGENT_DIR at a scratch directory for the duration of
+// this file's run, matching how getAgentDir() itself resolves overrides.
+const scratchAgentDir = mkdtempSync(join(tmpdir(), "sandbox-agent-dir-"));
+const previousAgentDirEnv = process.env.PI_CODING_AGENT_DIR;
+process.env.PI_CODING_AGENT_DIR = scratchAgentDir;
+after(() => {
+	if (previousAgentDirEnv === undefined) delete process.env.PI_CODING_AGENT_DIR;
+	else process.env.PI_CODING_AGENT_DIR = previousAgentDirEnv;
+	rmSync(scratchAgentDir, { recursive: true, force: true });
+});
+
+describe("isUnderProtectedConfigDir (task 1.1/1.4)", () => {
+	function withTempCwd<T>(fn: (cwd: string) => T): T {
+		const cwd = mkdtempSync(join(tmpdir(), "sandbox-protected-cwd-"));
+		try {
+			return fn(cwd);
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	}
+
+	test("matches the project config dir itself", () => {
+		withTempCwd((cwd) => {
+			assert.equal(isUnderProtectedConfigDir(projectPaths(cwd).dir, cwd), true);
+		});
+	});
+
+	test("matches a path nested under the project config dir", () => {
+		withTempCwd((cwd) => {
+			assert.equal(isUnderProtectedConfigDir(projectPaths(cwd).yaml, cwd), true);
+			assert.equal(isUnderProtectedConfigDir(join(projectPaths(cwd).dir, "sub/dir"), cwd), true);
+		});
+	});
+
+	test("matches the global config dir and paths nested under it", () => {
+		withTempCwd((cwd) => {
+			assert.equal(isUnderProtectedConfigDir(globalPaths().dir, cwd), true);
+			assert.equal(isUnderProtectedConfigDir(globalPaths().yaml, cwd), true);
+		});
+	});
+
+	test("does not match an unrelated path, including a sibling with a shared prefix", () => {
+		withTempCwd((cwd) => {
+			assert.equal(isUnderProtectedConfigDir(cwd, cwd), false);
+			assert.equal(isUnderProtectedConfigDir(join(cwd, ".ssh"), cwd), false);
+			// Same string prefix as the protected dir but not actually nested under
+			// it (no path separator boundary) - must not false-positive.
+			assert.equal(isUnderProtectedConfigDir(`${projectPaths(cwd).dir}-not-nested`, cwd), false);
+		});
+	});
+
+	test("filters one dropped and one kept mount from the same list, like resolveConfig does", () => {
+		withTempCwd((cwd) => {
+			const mounts = [
+				{ host: "/tmp/a", container: projectPaths(cwd).dir, mode: "rw" as const },
+				{ host: "/tmp/b", container: join(cwd, "src"), mode: "rw" as const },
+			];
+			const kept = mounts.filter((m) => !isUnderProtectedConfigDir(m.container, cwd));
+			assert.deepEqual(kept.map((m) => m.container), [join(cwd, "src")]);
+		});
+	});
+});
+
+describe("ensureProjectConfigDir (task 1.3)", () => {
+	function withTempCwd<T>(fn: (cwd: string) => T): T {
+		const cwd = mkdtempSync(join(tmpdir(), "sandbox-ensure-cwd-"));
+		try {
+			return fn(cwd);
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	}
+
+	test("creates the project config dir when missing", () => {
+		withTempCwd((cwd) => {
+			const { dir } = projectPaths(cwd);
+			assert.equal(existsSync(dir), false);
+			ensureProjectConfigDir(cwd);
+			assert.equal(existsSync(dir), true);
+		});
+	});
+
+	test("is a no-op when the directory already exists, including with content", () => {
+		withTempCwd((cwd) => {
+			const { dir, yaml } = projectPaths(cwd);
+			mkdirSync(dir, { recursive: true });
+			writeFileSync(yaml, "disabled: true\n", "utf-8");
+			ensureProjectConfigDir(cwd);
+			assert.equal(readFileSync(yaml, "utf-8"), "disabled: true\n");
+		});
+	});
+});
+
+describe("global config dir is ready before resolveConfig runs (task 2.3)", () => {
+	test("ensureDefaultDockerfile creates the global config dir", () => {
+		const { dir } = globalPaths();
+		// Freshly pointed at scratchAgentDir above; nothing has created it yet.
+		assert.equal(existsSync(dir), false);
+		ensureDefaultDockerfile();
+		assert.equal(existsSync(dir), true);
 	});
 });

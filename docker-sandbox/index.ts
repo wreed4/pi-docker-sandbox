@@ -23,8 +23,10 @@ import {
 import { Type } from "typebox";
 import {
 	ensureDefaultDockerfile,
+	ensureProjectConfigDir,
 	ensureSecretMaskEmptyFile,
 	globalPaths,
+	isUnderProtectedConfigDir,
 	mainWorktreeGitDir,
 	mergeConfig,
 	type MergedConfig,
@@ -183,12 +185,35 @@ export default function (pi: ExtensionAPI) {
 		// common dir is mounted — never the main worktree's working tree.
 		const worktreeGitDir = mainWorktreeGitDir(ctx.cwd);
 
+		// Ensure the project-scope config directory exists (host-user-owned)
+		// before it's bound into the container below — see ensureProjectConfigDir.
+		// The global scope's directory is already guaranteed to exist by
+		// ensureDefaultDockerfile(), called at session_start before any launch.
+		ensureProjectConfigDir(ctx.cwd);
+		const projectConfigDir = projectPaths(ctx.cwd).dir;
+		const globalConfigDir = globalPaths().dir;
+
 		// Always same-path bind-mount the project cwd (read-write), and the
 		// linked-worktree git common dir when applicable. These override any
 		// conflicting user mount at the same target so both stay functional.
-		const mounts: Mount[] = merged.mounts.filter((m) => m.container !== ctx.cwd && m.container !== worktreeGitDir);
+		// A `sandbox.yaml` mount targeting either docker-sandbox config directory
+		// (or a path nested under one) is dropped entirely — see the
+		// docker-sandbox-config capability's "Config directories cannot be
+		// reopened for write via mounts" requirement — so it can never reopen
+		// write access to the read-only self-mounts appended below.
+		const mounts: Mount[] = merged.mounts.filter(
+			(m) => m.container !== ctx.cwd && m.container !== worktreeGitDir && !isUnderProtectedConfigDir(m.container, ctx.cwd),
+		);
 		mounts.push({ host: ctx.cwd, container: ctx.cwd, mode: "rw" });
 		if (worktreeGitDir) mounts.push({ host: worktreeGitDir, container: worktreeGitDir, mode: "rw" });
+		// Unconditional, non-overridable read-only self-mounts of both
+		// docker-sandbox config directories — appended last so Docker's
+		// destination-depth mount ordering (see runContainer) makes them shadow
+		// the read-write project-cwd mount at those exact paths. See the
+		// docker-sandbox-runtime capability's "Config directories are read-only
+		// inside the container" requirement.
+		mounts.push({ host: projectConfigDir, container: projectConfigDir, mode: "ro" });
+		mounts.push({ host: globalConfigDir, container: globalConfigDir, mode: "ro" });
 
 		// No scan here: resolveConfig stays synchronous. The project-tree scan is
 		// bounded by a wall-clock budget and, on truncation, needs to await a
@@ -615,6 +640,7 @@ export default function (pi: ExtensionAPI) {
 				'`allow_secret_paths` — patterns exempted from masking, including built-in defaults, for a project that intentionally wants the agent to see a real secret file. ' +
 				"Always read the current file via `sandbox_view` first and edit it in place — `sandbox_edit` overwrites the whole file, so omitting an existing key deletes it.",
 			"Secret-path masking is default-on and enforced at the mount layer (empty tmpfs for directories, a shared empty read-only file for files), so it covers bash and every other tool uniformly; masks are computed once per container launch/relaunch, so a secret file created mid-session is not masked until the next relaunch.",
+			"Both docker-sandbox config directories (`<cwd>/.pi/docker-sandbox/` and `~/.pi/agent/extensions/docker-sandbox/`) are always read-only inside the container, unconditionally — a `mounts:` entry targeting either one (or a path nested under one) is dropped rather than applied. Durable config changes must go through `sandbox_edit`; editing those files via bash/write/edit inside the container will fail (read-only filesystem).",
 			"The sandbox always fails closed: if it's enabled but no container is running, tool calls error instead of running on the host — there is no config to change this; the only opt-out is `/sandbox:toggle`.",
 		],
 		parameters: Type.Object({}),
@@ -662,7 +688,12 @@ export default function (pi: ExtensionAPI) {
 					`Project trusted: ${state.projectTrusted}`,
 					`Toggle: ${enabled ? "enabled" : "disabled"}`,
 					`Mounts:`,
-					...state.config.mounts.map((m) => `  ${m.host} -> ${m.container} (${m.mode})`),
+					// The two config-directory read-only self-mounts are always present
+					// (see the "Protected config paths" section below) — excluded here so
+					// they read as an inherent guarantee, not something the user configured.
+					...state.config.mounts
+						.filter((m) => !isUnderProtectedConfigDir(m.container, ctx.cwd))
+						.map((m) => `  ${m.host} -> ${m.container} (${m.mode})`),
 					`Masked paths (secret-like, never readable in the container):`,
 					...(state.config.skipSecretScan
 						? ["  (scan skipped — skip_secret_scan is set)"]
@@ -676,6 +707,16 @@ export default function (pi: ExtensionAPI) {
 					`Env (names): ${state.config.env.map((e) => e.slice(0, e.indexOf("="))).join(", ") || "(none)"}`,
 				);
 			}
+			// Always shown, independent of whether a container has launched yet —
+			// a static fact about the resolved config, not read off state.config.mounts.
+			// See the docker-sandbox-runtime capability's "Config directories are
+			// read-only inside the container" requirement, "Visible in sandbox_view"
+			// scenario.
+			stateLines.push(
+				`Protected config paths (read-only in container):`,
+				`  ${projectPaths(ctx.cwd).dir}`,
+				`  ${gp.dir}`,
+			);
 			if (liveConfig) {
 				stateLines.push(
 					`Secret scan timeout: ${liveConfig.secretScanTimeoutMs}ms`,

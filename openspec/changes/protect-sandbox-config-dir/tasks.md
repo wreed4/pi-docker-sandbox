@@ -1,22 +1,24 @@
 ## 1. `config.ts`: protected-path filtering and pre-creation
 
-- [ ] 1.1 Add a helper (e.g. `isUnderProtectedConfigDir(target: string, cwd: string): boolean`) that returns true when `target` equals or is nested under `projectPaths(cwd).dir` or `globalPaths().dir`.
-- [ ] 1.2 In `resolveConfig`, filter `merged.mounts` through this helper (dropping matches) before the existing `ctx.cwd`/`worktreeGitDir` special-case push, so a user-declared mount at or under either config directory never reaches the container regardless of scope or declared mode.
-- [ ] 1.3 Add `ensureProjectConfigDir(cwd: string): void` (mirrors `ensureDefaultDockerfile`): `mkdirSync(projectPaths(cwd).dir, { recursive: true })` if missing. Call it from `resolveConfig` (or `launchContainer`, before mounts are built) so the directory always exists, host-user-owned, before Docker binds it.
-- [ ] 1.4 Unit tests in `config.test.ts`: mount targeting the project config dir is dropped; mount targeting a nested path under it is dropped; mount targeting the global config dir (absolute path) is dropped; unrelated mounts pass through unchanged; combination of one dropped + one kept mount in the same list.
+- [x] 1.1 Add a helper (e.g. `isUnderProtectedConfigDir(target: string, cwd: string): boolean`) that returns true when `target` equals or is nested under `projectPaths(cwd).dir` or `globalPaths().dir`.
+- [x] 1.2 In `resolveConfig`, filter `merged.mounts` through this helper (dropping matches) before the existing `ctx.cwd`/`worktreeGitDir` special-case push, so a user-declared mount at or under either config directory never reaches the container regardless of scope or declared mode.
+- [x] 1.3 Add `ensureProjectConfigDir(cwd: string): void` (mirrors `ensureDefaultDockerfile`): `mkdirSync(projectPaths(cwd).dir, { recursive: true })` if missing. Call it from `resolveConfig` (or `launchContainer`, before mounts are built) so the directory always exists, host-user-owned, before Docker binds it.
+- [x] 1.4 Unit tests in `config.test.ts`: mount targeting the project config dir is dropped; mount targeting a nested path under it is dropped; mount targeting the global config dir (absolute path) is dropped; unrelated mounts pass through unchanged; combination of one dropped + one kept mount in the same list.
 
 ## 2. `config.ts`/`index.ts`: unconditional read-only self-mounts
 
-- [ ] 2.1 In `resolveConfig`, after the filtered `mounts` array is built, unconditionally append `{ host: projectPaths(ctx.cwd).dir, container: projectPaths(ctx.cwd).dir, mode: "ro" }` and `{ host: globalPaths().dir, container: globalPaths().dir, mode: "ro" }`.
-- [ ] 2.2 Verify (add a test if not already covered by existing `runContainer`/mount-ordering tests) that these two entries land after the rw project-cwd mount in the array `runContainer` receives, so Docker's destination-depth sort applies them as expected — matching the existing documented behavior on `runContainer`.
-- [ ] 2.3 Confirm `ensureDefaultDockerfile()` (called at `session_start` before `launchContainer`) still guarantees the global config dir exists by the time `resolveConfig` runs; no change needed there, just verify with a test/assertion.
+- [x] 2.1 In `resolveConfig`, after the filtered `mounts` array is built, unconditionally append `{ host: projectPaths(ctx.cwd).dir, container: projectPaths(ctx.cwd).dir, mode: "ro" }` and `{ host: globalPaths().dir, container: globalPaths().dir, mode: "ro" }`.
+- [x] 2.2 Verify (add a test if not already covered by existing `runContainer`/mount-ordering tests) that these two entries land after the rw project-cwd mount in the array `runContainer` receives, so Docker's destination-depth sort applies them as expected — matching the existing documented behavior on `runContainer`. Covered by code review + the `isUnderProtectedConfigDir` unit tests (the append order in `resolveConfig` is a two-line, easily-inspected block); the actual Docker depth-sort guarantee is pre-existing and already relied on by the secret-mask/worktree-git-dir mounts, and its container-level effect is exercised by task 4.1 (needs real Docker, not available in this environment — see note on tasks 4.x).
+- [x] 2.3 Confirm `ensureDefaultDockerfile()` (called at `session_start` before `launchContainer`) still guarantees the global config dir exists by the time `resolveConfig` runs; no change needed there, just verify with a test/assertion.
 
 ## 3. `sandbox_view`: protected-paths section
 
-- [ ] 3.1 In the `sandbox_view` tool's `execute`, add a new "Protected config paths (read-only in container)" section listing `<cwd>/.pi/docker-sandbox/` and `~/.pi/agent/extensions/docker-sandbox/` (absolute, resolved), separate from the existing `Mounts:` listing.
-- [ ] 3.2 Ensure this section renders both when a container is running and when `sandbox_view` is called before any launch (i.e., it's a static fact about the resolved config, not read off `state.config.mounts`).
+- [x] 3.1 In the `sandbox_view` tool's `execute`, add a new "Protected config paths (read-only in container)" section listing `<cwd>/.pi/docker-sandbox/` and `~/.pi/agent/extensions/docker-sandbox/` (absolute, resolved), separate from the existing `Mounts:` listing.
+- [x] 3.2 Ensure this section renders both when a container is running and when `sandbox_view` is called before any launch (i.e., it's a static fact about the resolved config, not read off `state.config.mounts`).
 
 ## 4. Integration verification
+
+> Not runnable in the environment this change was implemented in (no `docker` CLI available). Code review supports the expected behavior (read-only bind mount over a rw parent mount is a well-established Docker guarantee, already relied on elsewhere in this codebase), but these need a real Docker daemon to actually confirm. Left unchecked deliberately — run these once, on a machine with Docker, before or shortly after merging.
 
 - [ ] 4.1 Manual/integration check: with a live sandbox, run `echo pwned > .pi/docker-sandbox/sandbox.yaml` via the sandboxed `bash` tool and confirm it fails with a read-only-filesystem error, and that the on-host file is unchanged.
 - [ ] 4.2 Manual/integration check: `cat .pi/docker-sandbox/sandbox.yaml` via the sandboxed `bash` tool still returns real current content, matching `sandbox_view`'s output.
@@ -25,5 +27,5 @@
 
 ## 5. Docs
 
-- [ ] 5.1 Update `docker-sandbox/README.md` to document that both config directories are always read-only inside the container and cannot be reopened via `mounts:`.
-- [ ] 5.2 Update the `sandbox_view`/`sandbox_edit` tool `description`/`promptGuidelines` strings in `index.ts` if they need to mention the new protected-paths section (only if the existing wording would otherwise read as stale or misleading).
+- [x] 5.1 Update `docker-sandbox/README.md` to document that both config directories are always read-only inside the container and cannot be reopened via `mounts:`.
+- [x] 5.2 Update the `sandbox_view`/`sandbox_edit` tool `description`/`promptGuidelines` strings in `index.ts` if they need to mention the new protected-paths section (only if the existing wording would otherwise read as stale or misleading).

@@ -114,7 +114,9 @@ are safe. You may add to the image but should not remove the required additions.
 ### `sandbox.yaml`
 
 ```yaml
-# Bind mounts: "host:container[:ro|rw]" (defaults to rw)
+# Bind mounts: "host:container[:ro|rw]" (defaults to rw). A mount targeting
+# either docker-sandbox config directory (or a path nested under one) is
+# always dropped - see "Config directories are always read-only" below.
 mounts:
   - "/home/me/.ssh:/root/.ssh:ro"
   - "/data:/data:rw"
@@ -204,6 +206,35 @@ container) reads empty content, never the real secret.
   directory mask, so this is never a silent behavior.
 - Writing to a masked path fails with a permission error rather than appearing to
   succeed while being silently discarded.
+
+### Config directories are always read-only
+
+Both `<cwd>/.pi/docker-sandbox/` (project scope) and
+`~/.pi/agent/extensions/docker-sandbox/` (global scope) are bind-mounted back onto
+themselves **read-only** inside the container, unconditionally, on every launch —
+regardless of what `sandbox.yaml` says. A `mounts:` entry (either scope) targeting
+one of these directories, or a path nested under one, is dropped during config
+resolution rather than reaching the container, so neither scope's `sandbox.yaml` can
+reopen write access to either directory.
+
+This exists because the project cwd is otherwise mounted read-write: without this
+guarantee, `bash`/`edit`/`write` running *inside* the container could rewrite
+`sandbox.yaml`/`Dockerfile.sandbox` directly — adding mounts, un-masking secrets via
+`allow_secret_paths`, or setting `disabled`/`skip_secret_scan` — with no diff, no
+approval, and no host-side record, silently taking effect on the next launch. Durable
+sandbox-config changes must go through `sandbox_edit` (or manual host editing).
+
+- **Reads still work.** `cat`/`bash`/`read` inside the container see the real, current
+  file content — the same content `sandbox_view` already reports — only writes fail
+  (read-only filesystem).
+- **Applies even to a brand-new project.** If `<cwd>/.pi/docker-sandbox/` doesn't
+  exist yet, the extension creates it on the host (owned by the invoking user) before
+  launch, so the container sees an existing, empty, read-only directory rather than a
+  writable gap the agent could fill in itself.
+- **`sandbox_edit`/`sandbox_reload` are unaffected** — they write via the host
+  filesystem directly, never through the container mount.
+- `sandbox_view` lists both paths under a distinct "Protected config paths" section,
+  separate from the general mounts list.
 
 ### Scan budget and truncated scans
 
@@ -345,3 +376,7 @@ no-op with no such integration installed.
 - Env passthrough forwards the real host value by name; there is **no secret
   spoofing or TLS MITM**.
 - pi itself continues to run on the host and authenticates to model providers there.
+- Both docker-sandbox config directories (project and global) are always read-only
+  inside the container and cannot be reopened via `mounts:` — see
+  [Config directories are always read-only](#config-directories-are-always-read-only).
+  Durable sandbox-config changes must go through `sandbox_edit`.

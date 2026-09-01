@@ -118,6 +118,25 @@ export function projectPaths(cwd: string): ScopePaths {
 	return { dir, dockerfile: join(dir, DOCKERFILE_NAME), yaml: join(dir, YAML_NAME) };
 }
 
+/**
+ * Whether `target` (a mount's container-side path) is the project-scope or
+ * global-scope docker-sandbox config directory for `cwd`, or a path nested
+ * under either one. Used to drop any `sandbox.yaml` `mounts` entry that
+ * would otherwise reopen write access to a config directory that is always
+ * forced read-only — see the docker-sandbox-config capability's "Config
+ * directories cannot be reopened for write via mounts" requirement. Plain
+ * string comparison, matching the existing `m.container !== ctx.cwd` style
+ * used for the cwd/worktree-git-dir special cases; callers are expected to
+ * pass already-absolute paths, as `sandbox.yaml` mount specs and `cwd`
+ * always are.
+ */
+export function isUnderProtectedConfigDir(target: string, cwd: string): boolean {
+	for (const dir of [projectPaths(cwd).dir, globalPaths().dir]) {
+		if (target === dir || target.startsWith(`${dir}/`)) return true;
+	}
+	return false;
+}
+
 interface MainWorktreeInfo {
 	/** Main worktree's root directory (`dirname(gitDir)`). */
 	root: string;
@@ -216,6 +235,22 @@ export function ensureDefaultDockerfile(): void {
 	if (!existsSync(dockerfile)) {
 		writeFileSync(dockerfile, DEFAULT_DOCKERFILE, "utf-8");
 	}
+}
+
+/**
+ * Ensure the project-scope docker-sandbox config directory exists on the
+ * host, owned by the invoking host user. Called before the container
+ * launches so the unconditional read-only self-mount of this directory (see
+ * the docker-sandbox-runtime capability's "Config directories are
+ * read-only inside the container" requirement) never causes Docker to
+ * auto-create it — which would make it root-owned on a typical rootful
+ * Docker install and later block `sandbox_edit`'s own host-side
+ * `mkdirSync`/`writeFileSync`. Never overwrites or touches an existing
+ * directory's contents.
+ */
+export function ensureProjectConfigDir(cwd: string): void {
+	const { dir } = projectPaths(cwd);
+	if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
 }
 
 /** Parse a sandbox.yaml file, tolerating a missing file. */
