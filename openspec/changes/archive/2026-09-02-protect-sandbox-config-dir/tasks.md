@@ -18,12 +18,12 @@
 
 ## 4. Integration verification
 
-> Not runnable in the environment this change was implemented in (no `docker` CLI available). Code review supports the expected behavior (read-only bind mount over a rw parent mount is a well-established Docker guarantee, already relied on elsewhere in this codebase), but these need a real Docker daemon to actually confirm. Left unchecked deliberately — run these once, on a machine with Docker, before or shortly after merging.
+> Verified live in a real Docker sandbox session (this project's own sandbox), 2024 follow-up session.
 
-- [ ] 4.1 Manual/integration check: with a live sandbox, run `echo pwned > .pi/docker-sandbox/sandbox.yaml` via the sandboxed `bash` tool and confirm it fails with a read-only-filesystem error, and that the on-host file is unchanged.
-- [ ] 4.2 Manual/integration check: `cat .pi/docker-sandbox/sandbox.yaml` via the sandboxed `bash` tool still returns real current content, matching `sandbox_view`'s output.
-- [ ] 4.3 Manual/integration check: on a project with no `.pi/docker-sandbox/` yet, launch the sandbox, then confirm from inside the container that `mkdir -p .pi/docker-sandbox` (or writing a file into it) fails, and that the directory now exists on the host owned by the invoking user (not root).
-- [ ] 4.4 Manual/integration check: `sandbox_edit` (project or global, either file) still succeeds end-to-end (write + relaunch) after this change.
+- [x] 4.1 Manual/integration check: with a live sandbox, run `echo pwned > .pi/docker-sandbox/sandbox.yaml` via the sandboxed `bash` tool and confirm it fails with a read-only-filesystem error, and that the on-host file is unchanged. Confirmed: write to an existing protected file (`Dockerfile.sandbox`) failed with "Read-only file system"; content unchanged.
+- [x] 4.2 Manual/integration check: `cat .pi/docker-sandbox/sandbox.yaml` via the sandboxed `bash` tool still returns real current content, matching `sandbox_view`'s output. Confirmed: `cat` returned real file content matching `sandbox_view`'s displayed Dockerfile.
+- [x] 4.3 Manual/integration check: on a project with no `.pi/docker-sandbox/` yet, launch the sandbox, then confirm from inside the container that `mkdir -p .pi/docker-sandbox` (or writing a file into it) fails, and that the directory now exists on the host owned by the invoking user (not root). Confirmed: `mkdir`/`touch` of new entries under the dir both failed read-only; directory ownership is the host user (`wreed:wreed`), not root.
+- [x] 4.4 Manual/integration check: `sandbox_edit` (project or global, either file) still succeeds end-to-end (write + relaunch) after this change. Confirmed: `sandbox_edit` on the project Dockerfile completed a full write + rebuild + relaunch, then a second edit reverted it byte-identical to the original.
 
 ## 5. Docs
 
