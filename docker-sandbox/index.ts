@@ -778,7 +778,7 @@ export default function (pi: ExtensionAPI) {
 		// no renderResult override, so the result still falls back to the tool's
 		// default plain-text rendering (the diff text returned from execute).
 		renderCall(args: unknown, theme: { fg: (color: string, text: string) => string; bold: (text: string) => string }) {
-			return { render: () => [formatSandboxEditCallTitle(args, theme)] };
+			return { render: () => [formatSandboxEditCallTitle(args, theme)], invalidate() {} };
 		},
 		async execute(_id, params, _signal, onUpdate, ctx) {
 			const paths = params.scope === "global" ? globalPaths() : projectPaths(ctx.cwd);
