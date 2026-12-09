@@ -318,3 +318,27 @@ describe("global config dir is ready before resolveConfig runs (task 2.3)", () =
 		assert.equal(existsSync(dir), true);
 	});
 });
+
+describe("env $(command) entries", () => {
+	test("value is the command's stdout with trailing newlines stripped", () => {
+		const merged = mergeConfig({ env: ["FOO=$(printf 'abc\n\n')"] }, {});
+		assert.ok(merged.env.includes("FOO=abc"));
+	});
+
+	test("literal values containing '=' and no $() wrapper stay verbatim", () => {
+		const merged = mergeConfig({ env: ["FOO=a=b", "BAR=$HOME", "BAZ=x$(echo y)"] }, {});
+		assert.ok(merged.env.includes("FOO=a=b"));
+		assert.ok(merged.env.includes("BAR=$HOME"));
+		assert.ok(merged.env.includes("BAZ=x$(echo y)"));
+	});
+
+	test("project command entry overrides global by name", () => {
+		const merged = mergeConfig({ env: ["T=old"] }, { env: ["T=$(echo new)"] });
+		assert.ok(merged.env.includes("T=new"));
+		assert.ok(!merged.env.includes("T=old"));
+	});
+
+	test("failing command throws naming the variable", () => {
+		assert.throws(() => mergeConfig({ env: ["T=$(echo boom >&2; exit 3)"] }, {}), /env T: command .* failed: boom/);
+	});
+});

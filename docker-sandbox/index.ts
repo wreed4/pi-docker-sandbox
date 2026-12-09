@@ -634,7 +634,7 @@ export default function (pi: ExtensionAPI) {
 			"`sandbox_edit` and `sandbox_reload` require interactive user approval and are declined in headless (print/JSON) sessions; `sandbox_view` is always available.",
 			'The yaml config (`sandbox_edit` with `file: yaml`) supports five top-level list keys, each optional: ' +
 				'`mounts` — bind mounts as "host:container[:ro|rw]" (mode defaults to rw); ' +
-				'`env` — bare "NAME" passes the real host value through, "NAME=value" sets a literal; ' +
+				'`env` — bare "NAME" passes the real host value through, "NAME=value" sets a literal, "NAME=$(command)" runs `command` on the host at each launch (10s timeout; failure aborts the launch) and uses its stdout; ' +
 				'`build_contexts` — named Docker build contexts as "name:/absolute/host/path", each becoming a `docker build --build-context name=path` flag so a Dockerfile can `COPY --from=name . /dest` from that host directory at build time (requires Docker >= 23 / buildx >= 0.8); ' +
 				'`secret_paths` — additional gitignore-lite patterns (e.g. "*.token") to mask inside the sandbox on top of the built-in default set (`.env`/`.env.*`, `.ssh/`, key/credential files — see `sandbox_view`\'s "Masked paths" section for what is currently masked); ' +
 				'`allow_secret_paths` — patterns exempted from masking, including built-in defaults, for a project that intentionally wants the agent to see a real secret file. ' +
@@ -770,7 +770,7 @@ export default function (pi: ExtensionAPI) {
 			}),
 			file: Type.Union([Type.Literal("dockerfile"), Type.Literal("yaml")], {
 				description:
-					'Which part to edit: the Dockerfile (image), or the yaml config. The yaml config supports five optional top-level list keys: `mounts` (bind mounts, each "host:container[:ro|rw]", mode defaults to rw), `env` (bare "NAME" passes the host value through, "NAME=value" sets a literal), `build_contexts` (named Docker build contexts, each "name:/absolute/host/path"; passed to `docker build` as `--build-context name=path` so a Dockerfile can `COPY --from=name . /dest` from that host directory at build time — requires Docker >= 23 / buildx >= 0.8), `secret_paths` (additional gitignore-lite patterns to mask on top of the built-in default secret-path set, e.g. "*.token"), and `allow_secret_paths` (patterns exempted from masking, including built-in defaults).',
+					'Which part to edit: the Dockerfile (image), or the yaml config. The yaml config supports five optional top-level list keys: `mounts` (bind mounts, each "host:container[:ro|rw]", mode defaults to rw), `env` (bare "NAME" passes the host value through, "NAME=value" sets a literal, "NAME=$(command)" uses the stdout of a host-side command run at launch), `build_contexts` (named Docker build contexts, each "name:/absolute/host/path"; passed to `docker build` as `--build-context name=path` so a Dockerfile can `COPY --from=name . /dest` from that host directory at build time — requires Docker >= 23 / buildx >= 0.8), `secret_paths` (additional gitignore-lite patterns to mask on top of the built-in default secret-path set, e.g. "*.token"), and `allow_secret_paths` (patterns exempted from masking, including built-in defaults).',
 			}),
 			content: Type.String({ description: "The full new file contents." }),
 		}),

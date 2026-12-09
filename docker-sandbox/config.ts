@@ -339,10 +339,45 @@ export function validateScanBudgetKeys(yaml: SandboxYaml, scope: "global" | "pro
 	}
 }
 
-/** Resolve one env entry into a "NAME=value" literal. */
+/** Wall-clock limit for a host-side `$(command)` env entry. */
+const ENV_COMMAND_TIMEOUT_MS = 10_000;
+
+/**
+ * Run an env-entry command on the host via `sh -c` and return its stdout with
+ * trailing newlines stripped (like shell command substitution). Throws on
+ * non-zero exit, timeout, or spawn failure so a broken credential command
+ * fails the launch visibly instead of silently dropping the variable.
+ */
+function runEnvCommand(name: string, command: string): string {
+	try {
+		const out = execFileSync("sh", ["-c", command], {
+			encoding: "utf8",
+			timeout: ENV_COMMAND_TIMEOUT_MS,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		return out.replace(/\n+$/, "");
+	} catch (err) {
+		const e = err as { message?: string; stderr?: string | Buffer };
+		const stderr = e.stderr ? String(e.stderr).trim() : "";
+		throw new Error(`env ${name}: command \`${command}\` failed: ${stderr || e.message || "unknown error"}`);
+	}
+}
+
+/**
+ * Resolve one env entry into a "NAME=value" literal. Forms:
+ * - `NAME`            host passthrough (skipped if unset on the host)
+ * - `NAME=value`      literal, used verbatim
+ * - `NAME=$(command)` value is the stdout of `command`, run on the host via
+ *                     `sh -c` at launch (the whole value must be one `$(...)`)
+ */
 function resolveEnvEntry(entry: string): string | null {
 	const eq = entry.indexOf("=");
 	if (eq >= 0) {
+		const name = entry.slice(0, eq);
+		const value = entry.slice(eq + 1);
+		if (value.startsWith("$(") && value.endsWith(")")) {
+			return `${name}=${runEnvCommand(name, value.slice(2, -1))}`;
+		}
 		// Literal NAME=value, used verbatim.
 		return entry;
 	}

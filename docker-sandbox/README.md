@@ -141,10 +141,13 @@ allow_secret_paths:
 build_contexts:
   - "hermes:/home/me/dev/pi-ext-hermes"
 
-# Env: bare NAME passes the real host value through; NAME=value is a literal
+# Env: bare NAME passes the real host value through; NAME=value is a literal;
+# NAME=$(command) runs `command` on the host (sh -c, 10s timeout) at launch and
+# uses its stdout (trailing newlines stripped). A failing command aborts the launch.
 env:
   - GITHUB_TOKEN        # passthrough of the host value
   - NODE_ENV=production # literal
+  - GH_TOKEN=$(gh auth token) # command output, evaluated on the host
 
 # Scan budget and sandbox on/off (see "Scan budget and truncated scans" below).
 # Plain scalars, project-overrides-global — not merged like the lists above.
@@ -373,6 +376,9 @@ no-op with no such integration installed.
 - Known secret-like paths inside the mounted project tree are masked by default — see
   [Secret path masking](#secret-path-masking-default-on). This is a curated,
   filename-based default and not a guarantee of catching every secret in a project.
+- `env` entries of the form `NAME=$(command)` run `command` on the host, outside the
+  sandbox, at every launch. Project `sandbox.yaml` is only read when the project is
+  trusted, so only trust projects whose `env` commands you are willing to run.
 - Env passthrough forwards the real host value by name; there is **no secret
   spoofing or TLS MITM**.
 - pi itself continues to run on the host and authenticates to model providers there.
